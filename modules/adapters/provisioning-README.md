@@ -1,0 +1,142 @@
+# The provisioning-adapter contract
+
+A **provisioning adapter** answers one question: *how does this machine become this
+IMAGE*, when the change is too large to apply in place and the machine is being replaced
+wholesale instead of switched (see `docs/reimage.md` for why that path exists at all).
+
+**Nothing in this repo calls a provisioning adapter.** `nixdeploy.publisher.provisioning`
+is read by no module and no code path; `modules/default.nix` renders no reimage command
+into the receiver's config either. What follows is the contract an adapter must satisfy,
+not a description of something currently running -- see `docs/reimage.md`'s "What is
+implemented" section for exactly which half exists.
+
+Read `modules/default.nix`'s own `provisioningAdapter` submodule first -- this file
+restates its contract in prose and shows how to satisfy it, but the submodule's option
+descriptions are the authoritative source. In short:
+
+- **`reimage`** -- a command line. Receives the image reference as its single argument.
+  Specified to run off the machine being replaced, because a machine cannot reliably
+  participate in its own replacement and requiring it to be reachable would reintroduce
+  the exact dependency reimaging exists to remove (see `docs/reimage.md`, "the circular
+  dependency it would break"). The only reimage code that exists today runs the opposite
+  way -- on the target, from `src/receive.rs` -- and it is reachable only from a
+  hand-written receiver config.
+- **`imageRef`** -- a command line printing the image reference this machine currently
+  runs from, or `null` if the provider cannot report that. Read by nothing; convergence is
+  judged from `currentPath` alone in every case.
+- Adapters are registered in `nixdeploy.publisher.provisioning`, an `attrsOf
+  provisioningAdapter` **keyed by provider**, and each machine states which provider it
+  uses via its own `nixdeploy.provider`. A machine whose provider has no entry in this
+  attrset gets a **terminal refusal** when it needs reimaging -- not a silent no-op (see
+  `docs/reimage.md`'s last section, and the assertion in `modules/default.nix` that
+  catches a ceiling set with no provider declared to route a refusal to at all). With no
+  reader for the attrset, that refusal is terminal with an entry too.
+
+## Granularity: what "keyed by provider" actually lets you do
+
+`provider` is `types.nullOr types.str`, "in the operator's own vocabulary" -- not an enum
+of known clouds. Nothing about the option surface requires one entry per cloud account, or
+even per cloud. Register `nixdeploy.publisher.provisioning` at whatever grain makes a
+single `reimage` command line unambiguous about which machine it targets:
+
+- **Coarse** -- one entry for an entire account/project, if your `reimage` command line
+  can determine which specific machine to act on from context it already has (an
+  inventory lookup keyed by hostname, a tag already applied to the instance, whatever your
+  own tooling already tracks).
+- **Fine** -- one entry per machine, if it can't. There is nothing wrong with
+  `nixdeploy.provider = "host-a"` on one machine and `nixdeploy.provider = "host-b"` on
+  another, each pointing at its own `nixdeploy.publisher.provisioning` entry whose
+  `reimage` command is already specific to that one machine. This is often the simplest
+  correct answer, and it costs nothing extra: the attrset is unbounded and machine count
+  was never meant to be a scaling concern here (see the top-level README's "pull is the
+  floor" section for why machine count costs the publisher nothing generally).
+
+This factory has no opinion on which you pick. Pick whichever makes the underlying CLI or
+IaC invocation actually correct, and let that decide the name.
+
+## Two ways to satisfy the contract
+
+### 1. `provisioning-generic.nix` -- wrap an existing CLI or IaC invocation
+
+Most providers already have a command that does the right thing: a cloud CLI subcommand
+that swaps a boot volume or replaces an instance from an image, a `terraform apply` against
+a machine resource pinned to a new image variable, a local script that already talks to
+your hypervisor. `provisioning-generic.nix`'s `mkAdapter` turns "a shell command that
+already does the right thing" into the exact shape `provisioningAdapter` needs --
+argument-count enforcement, a self-contained `PATH` via `runtimeInputs`, and safe
+interpolation of any non-secret configuration values the command needs. Read that file's
+own header comment for the full contract of `mkAdapter`'s arguments; this is the shape of
+using it, against a placeholder CLI (`cloudctl`, an invented name -- not a real product) and
+a placeholder host, so nothing below names anything about any real operator's
+infrastructure:
+
+```nix
+{ lib, pkgs, ... }:
+
+let
+  provisioningGeneric = import <nixdeploy>/modules/adapters/provisioning-generic.nix {
+    inherit lib pkgs;
+  };
+in
+{
+  nixdeploy.publisher.provisioning."host-a" = provisioningGeneric.mkAdapter {
+    name = "host-a";
+    runtimeInputs = [ pkgs.cloudctl ]; # a placeholder package; use your provider's real CLI
+
+    # $1 and $IMAGE_REF carry the same value -- see mkAdapter's own comment for why both
+    # exist. cloudctl here is invented syntax for illustration only.
+    reimageCommand = ''
+      cloudctl instances replace-boot-image \
+        --instance host-a.example.org \
+        --image "$IMAGE_REF" \
+        --wait
+    '';
+
+    # Omit imageRefCommand entirely for a provider that can't report this; convergence is
+    # then judged from currentPath alone, which is a legitimate, documented answer (see
+    # provisioningAdapter.imageRef's own description in modules/default.nix).
+    imageRefCommand = ''
+      cloudctl instances describe host-a.example.org --output-field=bootImage
+    '';
+
+    # Plain configuration, not a credential -- see mkAdapter's own comment for exactly why a
+    # secret must never land here. A credential path is fine (the command reads it itself);
+    # the credential's contents are not.
+    environment = {
+      CLOUDCTL_API_ENDPOINT = "https://api.example.org";
+    };
+  };
+}
+```
+
+### 2. A bespoke adapter module -- when one shell command isn't enough
+
+`mkAdapter` fits a provider whose replace-the-machine operation is genuinely one
+command (even a long one, with retries and polling baked into that one command's own
+script body). It does not fit a provider whose reimaging needs its own state -- rate
+limiting across attempts, a multi-step orchestration with its own systemd units, a health
+poll loop with hysteresis. For that shape, write a real NixOS module the same way this
+family's other adapter-contributing modules do: own your own option namespace, build
+whatever systemd units or scripts you need, and set
+
+```nix
+nixdeploy.publisher.provisioning.<name> = { reimage = "..."; imageRef = "..."; };
+```
+
+from inside it, via ordinary Nix attrset assignment -- exactly the value shape
+`provisioningAdapter` expects, built however you need to build it. Nothing about the
+`provisioningAdapter` submodule requires the value to come from `mkAdapter`; the factory
+is a convenience for the common case, not the only legal way to populate the registry.
+
+## What neither shape does for you
+
+Neither `mkAdapter` nor a bespoke adapter module is asked to decide **when** a machine
+should be reimaged, or to report the typed outcome of having done so (`Reimaged { image
+}`, per the top-level README's outcome list) -- that decision and that reporting belong to
+whatever invokes `reimage`, using the receiver's own sizing of the change against its own
+store (`maxInplaceDeltaBytes`, judged from narinfo metadata -- see `modules/default.nix`).
+An adapter's own contract stops at "the machine ends up running the named image, or this
+command exits non-zero" -- keep it that narrow. An adapter that tries to also decide
+policy about *when* to run duplicates a decision that belongs to the receiver, which is
+the only component that can see whether that decision was actually correct for its own
+store (see the top-level README's "Why the receiver decides").
