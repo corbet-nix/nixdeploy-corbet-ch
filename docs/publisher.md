@@ -1,5 +1,10 @@
 # Scheduled publication
 
+> This documents the schema-v3 compatibility publisher used during the
+> receiver-first migration. New release integrations use the content-addressed
+> [`release system`](release-system.md) and `nixdeploy promote`; they do not
+> create detached signatures or use a Git revision as release identity.
+
 `nixdeploy.publisher.enable` turns the already-working `nixdeploy publish` command into a
 real service and timer on the NixOS and system-manager backends. It does one job: validate,
 merge, sign and atomically write the target manifest a receiver reads.
@@ -65,7 +70,8 @@ host -> planes -> plane name -> { backend, identity?, target, boot? }
 ```
 
 `identity` is required only for a `home-manager` plane and forbidden on every other backend.
-`boot` is required on a `nixos` plane and forbidden on every other backend. It is either
+`boot` is required on a `nixos` plane, optional on the host-level `system-manager` plane,
+and forbidden on user and Darwin planes. It is either
 `{ mode: "none" }` or `{ mode: "managed", roles: { primary, nixrescue? } }`; each role is
 an exact artifact store path plus an optional provider image reference. The publisher
 validates those rules before it changes either output file.

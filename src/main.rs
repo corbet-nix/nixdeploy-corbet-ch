@@ -16,8 +16,10 @@ use std::env;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nixdeploy::promote;
 use nixdeploy::publish;
 use nixdeploy::receive;
+use nixdeploy::verify_release;
 
 /// `EX_USAGE` from `sysexits.h`. Deliberately outside the 0-4 range `Outcome::exit_code`
 /// uses: "you called this binary wrong" must not be mistakable for "the machine refused" or
@@ -35,6 +37,9 @@ fn main() -> ExitCode {
     match subcommand.as_str() {
         "receive" => receive_main(rest),
         "publish" => publish_main(rest),
+        "promote" => promote_main(rest),
+        "recover" => recover_main(rest),
+        "verify-release" => verify_release_main(rest),
         "-h" | "--help" | "help" => {
             println!("{}", USAGE);
             ExitCode::SUCCESS
@@ -42,6 +47,77 @@ fn main() -> ExitCode {
         other => {
             eprintln!("nixdeploy: unknown subcommand {:?}\n\n{}", other, USAGE);
             ExitCode::from(EXIT_USAGE)
+        }
+    }
+}
+
+fn verify_release_main(args: &[String]) -> ExitCode {
+    let parsed = match verify_release::parse_args(args) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!(
+                "nixdeploy verify-release: {}\n\n{}",
+                error,
+                verify_release::USAGE
+            );
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    match verify_release::verify(&parsed) {
+        Ok(inventory) => {
+            println!("{}", inventory.serialize());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("nixdeploy verify-release: {}", error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn recover_main(args: &[String]) -> ExitCode {
+    let parsed = match promote::parse_recover_args(args) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("nixdeploy recover: {}\n\n{}", error, promote::RECOVER_USAGE);
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    match promote::recover(&parsed) {
+        Ok(recovered) => {
+            println!(
+                "{}",
+                serde_json::to_string(&recovered).expect("Recovered always serializes")
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("nixdeploy recover: {}", error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn promote_main(args: &[String]) -> ExitCode {
+    let parsed = match promote::parse_args(args) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("nixdeploy promote: {}\n\n{}", error, promote::USAGE);
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    match promote::promote(&parsed, now) {
+        Ok(result) => {
+            println!("{}", result.serialize());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("nixdeploy promote: {}", error);
+            ExitCode::FAILURE
         }
     }
 }
@@ -102,4 +178,14 @@ nixdeploy -- deliver a prebuilt closure to a machine that did not build it.
   nixdeploy publish --targets FILE --revision REV --signing-key-file FILE --out FILE
       Render the manifest, sign it, write it and its detached signature.
       Builds nothing and uploads nothing. `nixdeploy publish` with no arguments
-      prints its own flags.";
+      prints its own flags.
+
+  nixdeploy promote --targets FILE --origin DIR --expected-base ID|none ...
+      Trusted release-service boundary: content-address, sign, journal and atomically move
+      the stable channel. Prints and durably records a terminal result.
+
+  nixdeploy recover --origin DIR --signing-key-file FILE
+      Restore stable from the signed immutable journal without replaying queued work.
+
+  nixdeploy verify-release --release FILE --public-key KEY
+      Verify a signed release and print every Nix store root it names.";

@@ -82,6 +82,10 @@ pub struct ReceiverConfig {
     /// cannot honestly claim.
     #[serde(default)]
     pub reimage: Option<ReimageConfig>,
+    /// Local actuator for one exact signed boot role, run only after the system target is
+    /// already current or a newly-activated target has passed its health gate.
+    #[serde(default)]
+    pub boot_role_reconcile: Option<BootRoleReconcileConfig>,
     /// Where this run's outcome is reported, if anywhere. Off unless configured.
     #[serde(default)]
     pub metrics: MetricsConfig,
@@ -106,6 +110,13 @@ pub struct ReceiverPlane {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReimageConfig {
+    pub command: String,
+    pub role: BootRole,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BootRoleReconcileConfig {
     pub command: String,
     pub role: BootRole,
 }
@@ -153,6 +164,9 @@ pub trait Env {
     /// The two things `delta::compute` asks about the world: what this store already has,
     /// and what the substituters say the rest costs.
     fn delta_sources(&self, cfg: &ReceiverConfig) -> Result<DeltaSources, String>;
+    /// Runtime facts used only by schema-v4 artifact compatibility checks. Keeping this
+    /// behind Env lets the full receiver test prove incompatibility stops before currentPath.
+    fn compatibility_facts(&self, cfg: &ReceiverConfig) -> Result<CompatibilityFacts, String>;
     /// UNIX seconds, for the metrics timestamp. Injected so a test can pin it.
     fn now_unix(&self) -> u64;
 }
@@ -160,6 +174,12 @@ pub trait Env {
 pub struct DeltaSources {
     pub store: Box<dyn LocalStore>,
     pub narinfo: Box<dyn NarinfoSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompatibilityFacts {
+    pub system: String,
+    pub store_version: String,
 }
 
 /// The real world: a real hostname, real HTTPS, and a real `nix` on this machine.
@@ -203,6 +223,31 @@ impl Env for RealEnv {
         })
     }
 
+    fn compatibility_facts(&self, cfg: &ReceiverConfig) -> Result<CompatibilityFacts, String> {
+        let output = Command::new(&cfg.nix_binary)
+            .args(["store", "info", "--json"])
+            .output()
+            .map_err(|e| format!("running {:?} store info --json: {}", cfg.nix_binary, e))?;
+        if !output.status.success() {
+            return Err(format!(
+                "{:?} store info --json exited {}: {}",
+                cfg.nix_binary,
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        #[derive(Deserialize)]
+        struct StoreInfo {
+            version: String,
+        }
+        let info: StoreInfo = serde_json::from_slice(&output.stdout)
+            .map_err(|e| format!("parsing nix store info --json: {}", e))?;
+        Ok(CompatibilityFacts {
+            system: local_system(),
+            store_version: info.version,
+        })
+    }
+
     fn now_unix(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -212,6 +257,14 @@ impl Env for RealEnv {
             // is the correct outcome for a machine that cannot say when anything happened.
             .unwrap_or(0)
     }
+}
+
+fn local_system() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    format!("{}-{}", std::env::consts::ARCH, os)
 }
 
 /// Facts about this run that the `Outcome` alone cannot carry, gathered as the run proceeds
@@ -506,6 +559,39 @@ fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Out
         };
     }
 
+    // Schema-v4 artifacts carry the only compatibility contract that matters at receive
+    // time. The client banner is provenance, not policy: compare the machine system and the
+    // store daemon's own implementation version before even asking what is currently active.
+    if let Some(artifact) = &target.artifact {
+        let facts = match env.compatibility_facts(cfg) {
+            Ok(facts) => facts,
+            Err(detail) => {
+                return Outcome::Failed {
+                    stage: Stage::Compatibility,
+                    detail: format!(
+                        "deployment set {}: cannot establish receiver compatibility: {}",
+                        target.deployment_set_id.as_deref().unwrap_or("<unknown>"),
+                        detail
+                    ),
+                }
+            }
+        };
+        if let Err(incompatible) = artifact
+            .requirements
+            .check(&facts.system, &facts.store_version)
+        {
+            return Outcome::Failed {
+                stage: Stage::Compatibility,
+                detail: format!(
+                    "deployment set {} target {:?}: {}",
+                    target.deployment_set_id.as_deref().unwrap_or("<unknown>"),
+                    target.store_path,
+                    incompatible
+                ),
+            };
+        }
+    }
+
     let current = match activate::current_path(&cfg.activation) {
         Ok(p) => p,
         Err(e) => {
@@ -550,6 +636,12 @@ fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Out
     }
 
     if current == target.store_path {
+        if let Err(detail) = reconcile_boot_role(cfg, &target) {
+            return Outcome::Failed {
+                stage: Stage::BootReconcile,
+                detail,
+            };
+        }
         return Outcome::AlreadyCurrent { rev: current };
     }
 
@@ -628,6 +720,12 @@ fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Out
                     };
                 }
             }
+            if let Err(detail) = reconcile_boot_role(cfg, &target) {
+                return Outcome::Failed {
+                    stage: Stage::BootReconcile,
+                    detail,
+                };
+            }
             Outcome::Converged {
                 from: current,
                 to: target.store_path,
@@ -703,6 +801,36 @@ fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Out
             }
         }
     }
+}
+
+/// Reconciles the exact boot artifact selected from the already-verified manifest. The command
+/// receives only that immutable store path; role selection stays in typed local configuration and
+/// is cross-checked against the signed document before anything runs.
+fn reconcile_boot_role(cfg: &ReceiverConfig, target: &manifest::Target) -> Result<(), String> {
+    let Some(request) = cfg.boot_role_reconcile.as_ref() else {
+        return Ok(());
+    };
+    let boot = target.boot.as_ref().ok_or_else(|| {
+        format!(
+            "boot-role reconciler requests {}, but the signed target declares no boot authority",
+            request.role
+        )
+    })?;
+    let artifact = boot.artifact(request.role).ok_or_else(|| {
+        format!(
+            "boot-role reconciler requests {}, but the signed target has no such artifact",
+            request.role
+        )
+    })?;
+    let raw = activate::run_with_arguments(&request.command, &[&artifact.artifact])
+        .map_err(|e| format!("running {} boot-role reconciler: {}", request.role, e))?;
+    if !raw.succeeded() {
+        return Err(format!(
+            "{} boot-role reconciler {} for signed artifact {:?}",
+            request.role, raw, artifact.artifact
+        ));
+    }
+    Ok(())
 }
 
 /// The currently running closure must be present in this machine's own store. This known
@@ -916,6 +1044,14 @@ pub fn load_config(path: &Path) -> Result<ReceiverConfig, String> {
             return Err("reimage.command must not be empty".to_string());
         }
     }
+    if let Some(reconcile) = &cfg.boot_role_reconcile {
+        if matches!(cfg.plane.backend, Backend::HomeManager | Backend::NixDarwin) {
+            return Err("bootRoleReconcile is valid only for system planes".to_string());
+        }
+        if reconcile.command.trim().is_empty() {
+            return Err("bootRoleReconcile.command must not be empty".to_string());
+        }
+    }
     Ok(cfg)
 }
 
@@ -1070,6 +1206,10 @@ mod tests {
                 "command": "/nix/store/xxx-provider/bin/reimage",
                 "role": "primary"
             },
+            "bootRoleReconcile": {
+                "command": "/nix/store/xxx-reconcile/bin/reconcile",
+                "role": "nixrescue"
+            },
             "metrics": { "textfile": "/var/lib/collector/nixdeploy.prom" }
         }"#;
         let cfg: ReceiverConfig = serde_json::from_str(json).expect("parse");
@@ -1085,6 +1225,12 @@ mod tests {
         let reimage = cfg.reimage.as_ref().expect("reimage request");
         assert_eq!(reimage.command, "/nix/store/xxx-provider/bin/reimage");
         assert_eq!(reimage.role, BootRole::Primary);
+        let reconcile = cfg
+            .boot_role_reconcile
+            .as_ref()
+            .expect("boot reconcile request");
+        assert_eq!(reconcile.command, "/nix/store/xxx-reconcile/bin/reconcile");
+        assert_eq!(reconcile.role, BootRole::Nixrescue);
         assert!(cfg.metrics.is_enabled());
     }
 

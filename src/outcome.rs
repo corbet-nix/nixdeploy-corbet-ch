@@ -119,7 +119,8 @@ pub enum RefusedReason {
 
 /// Which stage of a run broke, for `Outcome::Failed`. Ordered roughly as a run proceeds
 /// through it: config, manifest, persistent rejection state, delta sizing, activation, the
-/// health gate (split into the two cases described in the module doc), then rollback.
+/// health gate (split into the two cases described in the module doc), boot reconciliation,
+/// then rollback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Stage {
@@ -131,6 +132,11 @@ pub enum Stage {
     /// schema version is not one this receiver understands, its body did not parse, or this
     /// hostname has no entry in it. See `manifest.rs`.
     Manifest,
+    /// A verified schema-v4 artifact is for another system or requires a newer Nix store
+    /// daemon. Distribution branding is deliberately irrelevant: compatibility compares
+    /// the signed requirement with the daemon's own version, so upstream and Determinate
+    /// clients can coexist without pretending all revisions are interchangeable.
+    Compatibility,
     /// Persistent receiver state could not be prepared, read, parsed, or updated. This is
     /// checked before delta sizing or activation so a receiver never repeatedly applies a
     /// health-rejected target or invokes a destructive provider command without being able
@@ -169,6 +175,11 @@ pub enum Stage {
     /// A health-gate command ran and exited non-zero: the new closure is genuinely
     /// considered unhealthy. Rollback is attempted here (if the backend has one).
     HealthCheckFailed,
+    /// The system target is healthy (or was already current), but the configured local
+    /// actuator could not reconcile the exact boot-role artifact named by the signed
+    /// manifest. The system activation is deliberately left in place: this failure says
+    /// that boot durability is not yet converged, not that the running system is unhealthy.
+    BootReconcile,
     /// The health gate failed AND the subsequent `rollback` adapter command could not
     /// recover the machine (or none is configured for this backend). The most urgent of the
     /// `Failed` stages: the machine may be left on an unhealthy closure with no automatic
