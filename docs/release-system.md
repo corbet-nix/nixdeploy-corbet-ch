@@ -101,6 +101,18 @@ contiguous journal and restores stable from the exact immutable release named
 by its newest record. Recovery never replays old queue descriptors or invokes a
 historical publisher over today's keys and schema.
 
+History is the promotion journal, not the release parent chain. A release file is
+content-addressed and written once, so promoting a set that is byte-identical to an
+earlier one (a revert A -> B -> A, or one host flipping v1 -> v2 -> v1) serves the
+existing file with the `parentDeploymentSetId` it was first signed with, while the new
+journal record names the real previous release. That field is informational: it records
+what the file was first promoted on top of, not what preceded each later promotion.
+Recovery therefore checks the signed `releaseDigest` (the exact release bytes), the
+deployment-set ID and the contiguous chain of previous IDs in the journal, and does not
+require the release parent to equal the record's previous ID. Anything that needs the
+ordered history of what was served (retention, audit) must walk the journal records, not
+the parent links.
+
 After a terminal result, the queue owner can remove that request's descriptor
 and GC roots. The immutable release and journal are sufficient for recovery.
 
@@ -109,6 +121,17 @@ source branch. `nixdeploy verify-release --release FILE --public-key KEY` checks
 the signed envelope and prints a JSON inventory containing every configuration
 and managed-boot store root named by that deployment set. It is read-only and
 does not receive the signing key.
+
+## Staged rollout
+
+`nixdeploy promote --rings FILE` delivers a release ring by ring instead of all at once. Each
+ring is one ordinary partial promotion of this transaction (same compare-and-swap, same signed
+release and journal record, same lock and key); a ring opens only after every host of the
+previous one has reported a healthy activation of the exact artifact and its soak has elapsed.
+Without `--rings` nothing above changes, except that an all-at-once promotion also respects the
+leaves an open rollout has reserved (a request built against that rollout's base or an older
+release loses them), which needs a `rollouts/` directory and therefore never applies to an
+origin that has not run a staged rollout. See [`rings.md`](rings.md).
 
 ## Rolling Nix and Determinate
 

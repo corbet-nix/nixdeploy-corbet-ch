@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::release::{verify_release, ReleaseBootSpec, ReleaseDocument};
+use crate::release::{verify_release, ReleaseBootSpec, ReleaseDocument, ReleaseHostEntry};
 
 #[derive(Debug, Clone)]
 pub struct VerifyReleaseArgs {
@@ -68,8 +68,25 @@ pub fn verify(args: &VerifyReleaseArgs) -> Result<ReleaseInventory, VerifyReleas
 }
 
 pub fn inventory(document: &ReleaseDocument) -> ReleaseInventory {
+    ReleaseInventory {
+        version: 1,
+        deployment_set_id: document.deployment_set_id.clone(),
+        parent_deployment_set_id: document.parent_deployment_set_id.clone(),
+        published_at: document.published_at.clone(),
+        targets: set_targets(document.deployment_set.hosts.values())
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// Every Nix store root named by these host entries: each plane's configuration target and
+/// every managed boot role artifact. Shared with the staged-rollout view, which must name the
+/// roots of candidates that are not in any signed release yet.
+pub(crate) fn set_targets<'a>(
+    hosts: impl IntoIterator<Item = &'a ReleaseHostEntry>,
+) -> BTreeSet<String> {
     let mut targets = BTreeSet::new();
-    for host in document.deployment_set.hosts.values() {
+    for host in hosts {
         for plane in host.planes.values() {
             targets.insert(plane.artifact.target.clone());
             if let Some(ReleaseBootSpec::Managed { roles }) = &plane.boot {
@@ -80,13 +97,7 @@ pub fn inventory(document: &ReleaseDocument) -> ReleaseInventory {
             }
         }
     }
-    ReleaseInventory {
-        version: 1,
-        deployment_set_id: document.deployment_set_id.clone(),
-        parent_deployment_set_id: document.parent_deployment_set_id.clone(),
-        published_at: document.published_at.clone(),
-        targets: targets.into_iter().collect(),
-    }
+    targets
 }
 
 pub fn parse_args(args: &[String]) -> Result<VerifyReleaseArgs, VerifyReleaseError> {

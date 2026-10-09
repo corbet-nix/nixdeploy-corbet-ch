@@ -29,6 +29,8 @@ pub mod promote;
 pub mod publish;
 pub mod receive;
 pub mod release;
+pub mod report;
+pub mod rollout;
 pub mod verify_release;
 
 pub use outcome::{Outcome, RefusedReason, Stage};

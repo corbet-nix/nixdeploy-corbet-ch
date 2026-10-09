@@ -76,7 +76,9 @@ private deployment policy explicitly grants it.
   compare-and-swap promotion, writes the immutable release and signed journal,
   then atomically moves the stable channel. It builds nothing and uploads nothing —
   producing the closures and getting them into a binary cache the receivers
-  trust is the caller's job, done by whatever already does it.
+  trust is the caller's job, done by whatever already does it. With `--rings` the
+  same release is delivered ring by ring, each ring opening only after the previous
+  one has reported healthy ([`docs/rings.md`](docs/rings.md)).
 - **The receiver** runs on each managed machine. It reads the manifest, decides
   whether its configured plane can safely become that closure, and if so activates it. It is the
   only component that decides anything about a machine, because it is the only

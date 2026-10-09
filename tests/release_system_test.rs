@@ -591,6 +591,203 @@ fn recovery_restores_exact_channel_bytes_from_signed_immutable_journal() {
     fs::remove_dir_all(dir).ok();
 }
 
+/// The deployment-set IDs named by the journal, in generation order.
+fn journal_ids(dir: &std::path::Path) -> Vec<String> {
+    let mut names = fs::read_dir(dir.join("promotions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+        .iter()
+        .map(|name| {
+            let id = name
+                .split_once('-')
+                .and_then(|(_, rest)| rest.strip_suffix(".json"))
+                .expect("journal file name is <generation>-<set>.json");
+            format!("sha256:{}", id)
+        })
+        .collect()
+}
+
+/// A second fleet composition, different from `two_hosts()` on both hosts.
+fn changed_hosts() -> BTreeMap<String, ReleaseHostEntry> {
+    [
+        ("host-a".to_string(), host(PATH_C, 3, 'c')),
+        ("host-b".to_string(), host(PATH_D, 4, 'd')),
+    ]
+    .into_iter()
+    .collect()
+}
+
+#[test]
+fn reverting_to_an_earlier_set_keeps_promote_and_recover_working() {
+    let dir = tmpdir("aba");
+    let (public, key) = keys();
+    let store = ReleaseStore::new(&dir);
+    let a = DeploymentSet::new(two_hosts()).id();
+    let b = DeploymentSet::new(changed_hosts()).id();
+
+    let first = store
+        .promote(&request(two_hosts(), None, WHEN_1), "release-1", &key)
+        .expect("A");
+    assert_eq!(first.status, PromotionStatus::Promoted);
+    let second = store
+        .promote(
+            &request(changed_hosts(), Some(a.clone()), WHEN_2),
+            "release-1",
+            &key,
+        )
+        .expect("B");
+    assert_eq!(second.status, PromotionStatus::Promoted);
+    // The revert: exactly the set that was stable before B.
+    let revert = request(two_hosts(), Some(b.clone()), WHEN_3);
+    let third = store.promote(&revert, "release-1", &key).expect("A again");
+    assert_eq!(third.status, PromotionStatus::Promoted);
+    assert_eq!(third.generation, Some(3));
+    assert_eq!(third.deployment_set_id.as_deref(), Some(a.as_str()));
+    assert_eq!(
+        third.previous_deployment_set_id.as_deref(),
+        Some(b.as_str())
+    );
+
+    // The reverted release is what is served, byte for byte the original immutable file.
+    let channel = fs::read(dir.join("channels/stable.json")).unwrap();
+    let doc = verify_release(&channel, &public).expect("channel verifies");
+    assert_eq!(doc.deployment_set_id, a);
+    assert_eq!(
+        channel,
+        fs::read(dir.join(format!("releases/{}.json", a.trim_start_matches("sha256:")))).unwrap()
+    );
+    // The reused release keeps the parent it was first signed with; the journal is the history.
+    assert_eq!(doc.parent_deployment_set_id, None);
+    assert_eq!(journal_ids(&dir), vec![a.clone(), b.clone(), a.clone()]);
+
+    // Nothing is wedged: a retry of the revert is idempotent, recovery works, and so does
+    // every later promotion, including a second revert.
+    let retry = store.promote(&revert, "release-1", &key).expect("retry");
+    assert_eq!(retry.status, PromotionStatus::Unchanged);
+    assert_eq!(retry.generation, Some(3));
+    assert_eq!(store.recover(&key).unwrap(), Some(a.clone()));
+
+    let c_hosts: BTreeMap<_, _> = [
+        ("host-a".to_string(), host(PATH_D, 4, 'd')),
+        ("host-b".to_string(), host(PATH_C, 3, 'c')),
+    ]
+    .into_iter()
+    .collect();
+    let c = DeploymentSet::new(c_hosts.clone()).id();
+    let fourth = store
+        .promote(
+            &request(c_hosts, Some(a.clone()), "2026-08-12T09:00:00Z"),
+            "release-1",
+            &key,
+        )
+        .expect("a new set after the revert");
+    assert_eq!(fourth.status, PromotionStatus::Promoted);
+    assert_eq!(fourth.generation, Some(4));
+    assert_eq!(
+        fourth.previous_deployment_set_id.as_deref(),
+        Some(a.as_str())
+    );
+    assert_eq!(store.recover(&key).unwrap(), Some(c.clone()));
+
+    let fifth = store
+        .promote(
+            &request(two_hosts(), Some(c.clone()), "2026-08-12T10:00:00Z"),
+            "release-1",
+            &key,
+        )
+        .expect("A reverted to a second time");
+    assert_eq!(fifth.status, PromotionStatus::Promoted);
+    assert_eq!(fifth.generation, Some(5));
+    assert_eq!(store.recover(&key).unwrap(), Some(a.clone()));
+    assert_eq!(
+        journal_ids(&dir),
+        vec![a.clone(), b, a.clone(), c, a.clone()]
+    );
+    let channel = fs::read(dir.join("channels/stable.json")).unwrap();
+    assert_eq!(
+        verify_release(&channel, &public).unwrap().deployment_set_id,
+        a
+    );
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn one_host_flip_flopping_between_two_releases_keeps_promote_and_recover_working() {
+    let dir = tmpdir("flip-flop");
+    let (public, key) = keys();
+    let store = ReleaseStore::new(&dir);
+    let s1 = DeploymentSet::new(two_hosts()).id();
+
+    let only_a = |path: &str, byte: u8, digit: char| {
+        let mut r = request(
+            [("host-a".to_string(), host(path, byte, digit))]
+                .into_iter()
+                .collect(),
+            None,
+            WHEN_2,
+        );
+        r.hosts.insert("host-a".to_string());
+        r
+    };
+
+    store
+        .promote(&request(two_hosts(), None, WHEN_1), "release-1", &key)
+        .expect("v1 everywhere");
+    // host-a v1 -> v2.
+    let mut to_v2 = only_a(PATH_C, 3, 'c');
+    to_v2.expected_base = Some(s1.clone());
+    let v2 = store.promote(&to_v2, "release-1", &key).expect("v2");
+    assert_eq!(v2.status, PromotionStatus::Promoted);
+    let s2 = v2.deployment_set_id.clone().unwrap();
+    assert_ne!(s1, s2);
+    // host-a v2 -> v1: the composed set is byte-identical to the first one.
+    let mut back_to_v1 = only_a(PATH_A, 1, 'a');
+    back_to_v1.expected_base = Some(s2.clone());
+    back_to_v1.published_at = WHEN_3.to_string();
+    let v1 = store
+        .promote(&back_to_v1, "release-1", &key)
+        .expect("v1 again");
+    assert_eq!(v1.status, PromotionStatus::Promoted);
+    assert_eq!(v1.deployment_set_id.as_deref(), Some(s1.as_str()));
+    assert_eq!(v1.previous_deployment_set_id.as_deref(), Some(s2.as_str()));
+
+    let channel = fs::read(dir.join("channels/stable.json")).unwrap();
+    let doc = verify_release(&channel, &public).unwrap();
+    assert_eq!(doc.deployment_set_id, s1, "the reverted release is served");
+    assert_eq!(
+        doc.deployment_set.hosts["host-a"].planes["nixos"]
+            .artifact
+            .target,
+        PATH_A
+    );
+    assert_eq!(journal_ids(&dir), vec![s1.clone(), s2.clone(), s1.clone()]);
+
+    // The next promotion, on the other host, and recovery both still work.
+    assert_eq!(store.recover(&key).unwrap(), Some(s1.clone()));
+    let mut host_b = request(
+        [("host-b".to_string(), host(PATH_D, 4, 'd'))]
+            .into_iter()
+            .collect(),
+        Some(s1.clone()),
+        "2026-08-12T09:00:00Z",
+    );
+    host_b.hosts.insert("host-b".to_string());
+    let next = store.promote(&host_b, "release-1", &key).expect("next");
+    assert_eq!(next.status, PromotionStatus::Promoted);
+    assert_eq!(next.generation, Some(4));
+    assert_eq!(
+        next.previous_deployment_set_id.as_deref(),
+        Some(s1.as_str())
+    );
+    assert_eq!(store.recover(&key).unwrap(), next.deployment_set_id);
+
+    fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn compatibility_is_based_on_system_and_store_daemon_not_determinate_branding() {
     let requirements = ArtifactRequirements {
@@ -659,6 +856,7 @@ fn trusted_promote_boundary_writes_a_terminal_result_and_signed_channel() {
             published_at: Some(WHEN_1.to_string()),
             request_id: "request-17".to_string(),
             result_file: result_file.clone(),
+            rings: None,
         },
         0,
     )

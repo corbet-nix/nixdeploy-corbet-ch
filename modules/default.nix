@@ -228,7 +228,7 @@ let
   # wholesale, because that submodule also carries two function-valued verbs that must never
   # reach JSON (see `activationAdapter` above).
   #
-  # `reimage`, `bootRoleReconcile` and `metrics` are the optional fields `ReceiverConfig`
+  # `reimage`, `bootRoleReconcile`, `metrics` and `report` are the optional fields `ReceiverConfig`
   # declares `#[serde(default)]`, and all are rendered here from their receiver options
   # directly, not from `publisher.provisioning` (that registry stays the PUBLISHER's, read by
   # nothing at all; see its own doc above). Both are OMITTED, not rendered as `null`, when
@@ -269,6 +269,13 @@ let
   // optionalAttrs (cfg.receiver.metrics.textfile != null || cfg.receiver.metrics.pushUrl != null) {
     metrics = filterAttrs (_: v: v != null) {
       inherit (cfg.receiver.metrics) textfile pushUrl;
+    };
+  }
+  # Same rule as `metrics`: `report` is a bare struct on `ReceiverConfig`, so it is omitted when
+  # unset (never `null`), and an unset `tokenFile` is omitted rather than written as null.
+  // optionalAttrs (cfg.receiver.report.url != null) {
+    report = filterAttrs (_: v: v != null) {
+      inherit (cfg.receiver.report) url tokenFile;
     };
   };
 in
@@ -583,6 +590,39 @@ in
             and the run's timestamp is still emitted here on every outcome including
             failures, so an unreachable push endpoint shows up as staleness rather than as
             silence.
+          '';
+        };
+      };
+
+      report = {
+        url = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          example = "https://reports.example.org/nixdeploy";
+          description = ''
+            Base URL this receiver reports its run to. After every run it `PUT`s one small JSON
+            document, `<url>/<host>/<plane>.json`: the typed outcome plus the exact signed
+            target and release it concerned. That is the only way the release service learns
+            that a host is healthy on a particular artifact, which a staged rollout
+            (`nixdeploy promote --rings`, `docs/rings.md`) requires before it opens the next
+            ring. A ring whose hosts never report stalls at its deadline; it never blocks
+            convergence, because the receiver still pulls everything from the signed channel.
+
+            Same guarantee as the metrics sinks: a failing upload never changes the run's
+            outcome. Enable it on every receiver BEFORE the first staged rollout, exactly like
+            the receiver-first migration of a schema change.
+          '';
+        };
+
+        tokenFile = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          example = "/run/secrets/nixdeploy-report-token";
+          description = ''
+            File holding a bearer token sent as `Authorization: Bearer <token>` with every
+            report. A path, not a value: the rendered receiver config is world-readable on a
+            Nix host and a credential must not be. Leave null for an intake that authenticates
+            some other way.
           '';
         };
       };

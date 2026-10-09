@@ -79,6 +79,8 @@ let
   bootReconcileRequest = { command = bootReconcileCommand; role = "nixrescue"; };
   metricsTextfile = "/var/lib/collector/nixdeploy.prom";
   metricsPushUrl = "https://pushgateway.example.org/metrics/job/nixdeploy";
+  reportUrl = "https://reports.example.org/nixdeploy";
+  reportTokenFile = "/run/secrets/nixdeploy-report-token";
 
   receiverFixture = {
     nixdeploy.provider = "example-provider";
@@ -572,6 +574,25 @@ in
       && builtins.attrNames json.metrics == [ "pushUrl" "textfile" ]
     )
     "expected receiver actuators and metrics sinks to reach the rendered config verbatim")
+
+  # Activation reports (docs/rings.md): off unless a URL is set, and an unset token file is
+  # omitted rather than rendered as null (the receiver's `tokenFile` is an Option, but the
+  # rule here is one rule for every optional key).
+  (check "emission/config-file/renders-the-report-sink-only-when-configured"
+    (
+      let
+        json = configJsonOf (evalWith "nixos" (lib.recursiveUpdate receiverFixture {
+          nixdeploy.receiver.report = { url = reportUrl; tokenFile = reportTokenFile; };
+        }));
+        urlOnly = configJsonOf (evalWith "nixos" (lib.recursiveUpdate receiverFixture {
+          nixdeploy.receiver.report.url = reportUrl;
+        }));
+      in
+      json.report == { url = reportUrl; tokenFile = reportTokenFile; }
+      && urlOnly.report == { url = reportUrl; }
+      && !(nixosConfig ? report)
+    )
+    "expected `report` to be rendered only when a URL is configured, without a null tokenFile")
 
   (check "emission/config-file/omits-optional-actuators-and-metrics-when-unset"
     (!(nixosConfig ? reimage)

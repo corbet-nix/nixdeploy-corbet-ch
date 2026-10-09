@@ -15,7 +15,10 @@ use serde::Serialize;
 
 use crate::atomicfile::write_atomic;
 use crate::manifest::parse_signing_key;
-use crate::release::{PromotionOutcome, PromotionRequest, ReleaseHostEntry, ReleaseStore};
+use crate::release::{
+    PromotionError, PromotionOutcome, PromotionRequest, ReleaseHostEntry, ReleaseStore,
+};
+use crate::rollout::{self, RingInput, RolloutOutcome, RolloutView, StartInput, StepContext};
 
 #[derive(Debug, Clone)]
 pub struct PromoteArgs {
@@ -28,6 +31,23 @@ pub struct PromoteArgs {
     pub published_at: Option<String>,
     pub request_id: String,
     pub result_file: PathBuf,
+    /// Staged rollout. `None` is exactly the all-or-nothing promotion this command has
+    /// always been; nothing below changes for a caller that never sets it.
+    pub rings: Option<RingArgs>,
+}
+
+/// Inputs of a staged rollout (`rollout.rs`, `docs/rings.md`).
+#[derive(Debug, Clone)]
+pub struct RingArgs {
+    /// Rings in rollout order, as the inventory exports them.
+    pub rings_file: PathBuf,
+    /// Gate deadline for rings whose entry carries none. There is no built-in default: how long
+    /// a ring may take is policy.
+    pub default_deadline: Option<u64>,
+    /// Where receiver reports are read from. Required, with no default: the directory is
+    /// written by an intake that must not have write access to the origin, so it belongs
+    /// outside it.
+    pub reports_dir: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +68,11 @@ pub struct PromotionResult {
     pub version: u32,
     pub request_id: String,
     pub outcome: PromotionOutcome,
+    /// Present only when a staged rollout existed: which rings were opened and how it ended.
+    /// Absent (not `null`) for a plain promotion, so its result file is byte-for-byte what it
+    /// has always been.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<RolloutView>,
 }
 
 impl PromotionResult {
@@ -64,6 +89,10 @@ pub enum PromoteError {
     Key(PathBuf, String),
     Promote(String),
     Write(PathBuf, String),
+    /// A staged rollout exists and is not finished (waiting or halted). Not a failure and not
+    /// a terminal result: nothing was written to the result file, so the queue keeps the
+    /// request and its GC roots and presents it again.
+    RolloutOpen(Box<RolloutView>),
 }
 
 impl fmt::Display for PromoteError {
@@ -80,11 +109,24 @@ impl fmt::Display for PromoteError {
             PromoteError::Write(path, error) => {
                 write!(f, "writing terminal result {}: {}", path.display(), error)
             }
+            PromoteError::RolloutOpen(view) => write!(
+                f,
+                "rollout {} is {}: no terminal result yet",
+                view.rollout_id, view.state
+            ),
         }
     }
 }
 
 impl std::error::Error for PromoteError {}
+
+/// Storage, locking and trust failures of the release store are infrastructure errors: no
+/// result is written and the request is safe to retry.
+impl From<PromotionError> for PromoteError {
+    fn from(error: PromotionError) -> Self {
+        PromoteError::Promote(error.to_string())
+    }
+}
 
 pub fn promote(args: &PromoteArgs, now_unix: u64) -> Result<PromotionResult, PromoteError> {
     let targets_text = fs::read_to_string(&args.targets_file)
@@ -107,13 +149,26 @@ pub fn promote(args: &PromoteArgs, now_unix: u64) -> Result<PromotionResult, Pro
             .clone()
             .unwrap_or_else(|| iso8601_utc(now_unix)),
     };
-    let outcome = ReleaseStore::new(&args.origin)
-        .promote(&request, &key_name, &key)
-        .map_err(|e| PromoteError::Promote(e.to_string()))?;
+    let (outcome, rollout) = match &args.rings {
+        // The all-at-once promotion. It differs from `ReleaseStore::promote` only in that it
+        // honours the leaves an open staged rollout has reserved; without a rollout directory
+        // it is that call.
+        None => {
+            let outcome = rollout::promote_unstaged(
+                &ReleaseStore::new(&args.origin),
+                &request,
+                &key_name,
+                &key,
+            )?;
+            (outcome, None)
+        }
+        Some(rings) => promote_staged(args, rings, &request, &key_name, &key, now_unix)?,
+    };
     let result = PromotionResult {
         version: 1,
         request_id: args.request_id.clone(),
         outcome,
+        rollout,
     };
     let mut bytes = serde_json::to_vec_pretty(&result)
         .expect("PromotionResult contains only serializable fields");
@@ -121,6 +176,43 @@ pub fn promote(args: &PromoteArgs, now_unix: u64) -> Result<PromotionResult, Pro
     write_atomic(&args.result_file, &bytes, 0o644)
         .map_err(|e| PromoteError::Write(args.result_file.clone(), e))?;
     Ok(result)
+}
+
+/// The ring path of `promote`: start the rollout, or step the one this request already began.
+/// Returns the terminal outcome, or [`PromoteError::RolloutOpen`] when the rollout is not
+/// finished -- in which case, deliberately, no result file is written.
+fn promote_staged(
+    args: &PromoteArgs,
+    rings: &RingArgs,
+    request: &PromotionRequest,
+    key_name: &str,
+    key: &ed25519_dalek::SigningKey,
+    now_unix: u64,
+) -> Result<(PromotionOutcome, Option<RolloutView>), PromoteError> {
+    // Read only if a new rollout is planned: a request that already started one is stepped
+    // from its own log and never looks at the ring file again.
+    let read_rings = || -> Result<RingInput, PromoteError> {
+        let text = fs::read_to_string(&rings.rings_file)
+            .map_err(|e| PromoteError::Read(rings.rings_file.clone(), e.to_string()))?;
+        Ok(rollout::parse_rings(&text))
+    };
+    let input = StartInput {
+        request,
+        request_id: &args.request_id,
+        result_file: &args.result_file,
+        rings: &read_rings,
+        default_deadline: rings.default_deadline,
+    };
+    let ctx = StepContext {
+        key_name,
+        key,
+        reports_dir: &rings.reports_dir,
+        now: now_unix,
+    };
+    match rollout::start(&ReleaseStore::new(&args.origin), &input, &ctx)? {
+        RolloutOutcome::Done { outcome, rollout } => Ok((outcome, rollout)),
+        RolloutOutcome::Open(view) => Err(PromoteError::RolloutOpen(Box::new(view))),
+    }
 }
 
 /// Repairs only the mutable stable channel from the newest verified immutable promotion
@@ -183,6 +275,9 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
     let mut published_at = None;
     let mut request_id = None;
     let mut result_file = None;
+    let mut rings_file = None;
+    let mut ring_deadline = None;
+    let mut reports_dir = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -191,6 +286,19 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
             None => (args[i].as_str(), None),
         };
         match flag {
+            "--rings" => rings_file = Some(PathBuf::from(value_of(args, &mut i, flag, inline)?)),
+            "--ring-deadline" => {
+                let value = value_of(args, &mut i, flag, inline)?;
+                ring_deadline = Some(value.parse::<u64>().ok().filter(|v| *v > 0).ok_or_else(
+                    || {
+                        PromoteError::Usage(format!(
+                            "--ring-deadline {:?} is not a positive number of seconds",
+                            value
+                        ))
+                    },
+                )?);
+            }
+            "--reports" => reports_dir = Some(PathBuf::from(value_of(args, &mut i, flag, inline)?)),
             "--targets" => {
                 targets_file = Some(PathBuf::from(value_of(args, &mut i, flag, inline)?))
             }
@@ -242,6 +350,27 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
             "--request-id must not be empty".to_string(),
         ));
     }
+    // The ring options mean nothing without a ring file; accepting them silently would let an
+    // operator believe a rollout is staged when it is all-or-nothing.
+    if rings_file.is_none() && (ring_deadline.is_some() || reports_dir.is_some()) {
+        return Err(PromoteError::Usage(
+            "--ring-deadline and --reports are only valid together with --rings".to_string(),
+        ));
+    }
+    let rings = match rings_file {
+        None => None,
+        Some(rings_file) => Some(RingArgs {
+            rings_file,
+            default_deadline: ring_deadline,
+            // No default: the reports directory is written by an intake and must not be
+            // guessed into the origin, which only the release service may write.
+            reports_dir: reports_dir.ok_or_else(|| {
+                PromoteError::Usage(
+                    "--reports DIR is required with --rings (outside the origin)".to_string(),
+                )
+            })?,
+        }),
+    };
     Ok(PromoteArgs {
         targets_file: targets_file
             .ok_or_else(|| PromoteError::Usage("--targets is required".to_string()))?,
@@ -256,10 +385,11 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
         request_id,
         result_file: result_file
             .ok_or_else(|| PromoteError::Usage("--result is required".to_string()))?,
+        rings,
     })
 }
 
-fn value_of(
+pub(crate) fn value_of(
     args: &[String],
     i: &mut usize,
     flag: &str,
@@ -276,7 +406,7 @@ fn value_of(
     }
 }
 
-fn iso8601_utc(unix_seconds: u64) -> String {
+pub(crate) fn iso8601_utc(unix_seconds: u64) -> String {
     let days = (unix_seconds / 86_400) as i64;
     let seconds = unix_seconds % 86_400;
     let z = days + 719_468;
@@ -311,10 +441,17 @@ pub const USAGE: &str = "\
 nixdeploy promote --targets FILE --origin DIR --expected-base ID|none
                   --signing-key-file FILE --request-id ID --result FILE
                   [--published-at TS] [--host HOST...] [--plane PLANE...]
+                  [--rings FILE --reports DIR [--ring-deadline SECONDS]]
 
 Atomically compose and promote a signed schema-v4 deployment set. The targets file is an
 unsigned candidate host map with per-artifact provenance. Every terminal request writes FILE;
-infrastructure errors write no terminal result and are safe to retry.";
+infrastructure errors write no terminal result and are safe to retry.
+
+With --rings the release is delivered ring by ring instead of all at once (docs/rings.md).
+FILE is the inventory's ring export. Each run performs what is due and returns; run the same
+request again to continue. A run that leaves the rollout waiting exits 75 and one that leaves it
+halted exits 79, both with a JSON status on stdout and no result file; the request is finished
+only when FILE is written. Without --rings behaviour is unchanged.";
 
 pub const RECOVER_USAGE: &str = "\
 nixdeploy recover --origin DIR --signing-key-file FILE

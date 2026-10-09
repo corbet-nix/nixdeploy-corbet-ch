@@ -32,6 +32,7 @@ use crate::delta::{self, LocalStore, NarinfoSource};
 use crate::manifest::{self, Backend, BootRole, Fetcher, HttpFetcher};
 use crate::metrics::{self, MetricsConfig, RunReport};
 use crate::outcome::{Outcome, RefusedReason, Stage};
+use crate::report::{self, Report, ReportConfig, REPORT_VERSION};
 
 /// The receiver's on-disk config. Policy field names and nesting deliberately mirror
 /// `nixdeploy.receiver`'s own option paths in `modules/default.nix` (`manifest.url`,
@@ -92,6 +93,11 @@ pub struct ReceiverConfig {
     /// Where this run's outcome is reported, if anywhere. Off unless configured.
     #[serde(default)]
     pub metrics: MetricsConfig,
+    /// Where this run's activation report is uploaded, if anywhere. Off unless configured.
+    /// This is how the release service learns that a host is healthy on an exact artifact
+    /// (`report.rs`); a staged rollout (`rollout.rs`) will not open its next ring without it.
+    #[serde(default)]
+    pub report: ReportConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,6 +284,13 @@ struct Measured {
     delta_bytes: Option<u64>,
     ceiling: Option<u64>,
     reimage_owed: bool,
+    /// This machine's own hostname, once determined: the identity its report is filed under.
+    host: Option<String>,
+    /// What the verified manifest said this run was working on. `None` until a manifest was
+    /// fetched and verified -- a run that failed earlier has no exact artifact to report.
+    deployment_set_id: Option<String>,
+    target: Option<String>,
+    closure_digest: Option<String>,
 }
 
 /// A run against the real world.
@@ -358,6 +371,35 @@ fn report(cfg: &ReceiverConfig, env: &dyn Env, outcome: &Outcome, measured: &Mea
     for error in errors {
         eprintln!(
             "nixdeploy: metrics {} -- reporting only; the run's outcome is unchanged",
+            error
+        );
+    }
+    send_report(cfg, env, outcome, measured);
+}
+
+/// Uploads this run's activation report. Same rule as the metrics sinks: a failed upload is
+/// printed and discarded, never allowed to change what the run decided.
+fn send_report(cfg: &ReceiverConfig, env: &dyn Env, outcome: &Outcome, measured: &Measured) {
+    if !cfg.report.is_enabled() {
+        return;
+    }
+    // Without a hostname there is no identity to file the report under.
+    let Some(host) = measured.host.clone() else {
+        return;
+    };
+    let report = Report {
+        version: REPORT_VERSION,
+        host,
+        plane: cfg.plane.name.clone(),
+        deployment_set_id: measured.deployment_set_id.clone(),
+        target: measured.target.clone(),
+        closure_digest: measured.closure_digest.clone(),
+        outcome: outcome.clone(),
+        reported_at: env.now_unix(),
+    };
+    if let Err(error) = report::send(&cfg.report, &report) {
+        eprintln!(
+            "nixdeploy: report {} -- reporting only; the run's outcome is unchanged",
             error
         );
     }
@@ -613,6 +655,8 @@ fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Out
         }
     };
 
+    measured.host = Some(hostname.clone());
+
     let target = match manifest::fetch_and_verify(
         env.fetcher(),
         &cfg.manifest.url,
@@ -628,6 +672,13 @@ fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Out
             }
         }
     };
+
+    measured.deployment_set_id = target.deployment_set_id.clone();
+    measured.target = Some(target.store_path.clone());
+    measured.closure_digest = target
+        .artifact
+        .as_ref()
+        .map(|artifact| artifact.closure_digest.clone());
 
     if target.backend != cfg.plane.backend {
         return Outcome::Failed {

@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use nixdeploy::promote;
 use nixdeploy::publish;
 use nixdeploy::receive;
+use nixdeploy::rollout;
 use nixdeploy::verify_release;
 
 /// `EX_USAGE` from `sysexits.h`. Deliberately outside the 0-4 range `Outcome::exit_code`
@@ -38,6 +39,7 @@ fn main() -> ExitCode {
         "receive" => receive_main(rest),
         "publish" => publish_main(rest),
         "promote" => promote_main(rest),
+        "rollout" => rollout_main(rest),
         "recover" => recover_main(rest),
         "verify-release" => verify_release_main(rest),
         "-h" | "--help" | "help" => {
@@ -115,8 +117,39 @@ fn promote_main(args: &[String]) -> ExitCode {
             println!("{}", result.serialize());
             ExitCode::SUCCESS
         }
+        Err(promote::PromoteError::RolloutOpen(view)) => {
+            println!("{}", view.serialize());
+            ExitCode::from(rollout::exit_code(&view))
+        }
         Err(error) => {
             eprintln!("nixdeploy promote: {}", error);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn rollout_main(args: &[String]) -> ExitCode {
+    let command = match rollout::parse_command(args) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("nixdeploy rollout: {}\n\n{}", error, rollout::USAGE);
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    match rollout::run_command(&command, &mut std::io::stdin(), now) {
+        Ok(output) => {
+            println!("{}", output.json);
+            if output.exit == rollout::EXIT_FAILED {
+                eprintln!("nixdeploy rollout: a rollout log is untrusted or failed to step; see `errors` above");
+            }
+            ExitCode::from(output.exit)
+        }
+        Err(error) => {
+            eprintln!("nixdeploy rollout: {}", error);
             ExitCode::FAILURE
         }
     }
@@ -183,6 +216,13 @@ nixdeploy -- deliver a prebuilt closure to a machine that did not build it.
   nixdeploy promote --targets FILE --origin DIR --expected-base ID|none ...
       Trusted release-service boundary: content-address, sign, journal and atomically move
       the stable channel. Prints and durably records a terminal result.
+
+  nixdeploy promote ... --rings FILE --reports DIR
+      Staged rollout: deliver the release ring by ring, each ring opening only after the
+      previous one reported healthy. Exit 75 = waiting, 79 = halted; see `nixdeploy rollout`.
+
+  nixdeploy rollout advance|resume|abort|status|ingest ...
+      Drive, re-open, end or inspect staged rollouts, and install receiver reports.
 
   nixdeploy recover --origin DIR --signing-key-file FILE
       Restore stable from the signed immutable journal without replaying queued work.

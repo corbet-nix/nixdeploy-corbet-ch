@@ -211,6 +211,9 @@ pub struct ReleaseBootArtifact {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ReleaseDocument {
     pub deployment_set_id: String,
+    /// The stable release this file was FIRST signed on top of. Informational only: release
+    /// files are content-addressed and immutable, so a set promoted again later (A -> B -> A)
+    /// keeps its original parent. The promotion journal, not this field, is the history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_deployment_set_id: Option<String>,
     pub published_at: String,
@@ -428,33 +431,36 @@ impl ReleaseStore {
         key_name: &str,
         key: &SigningKey,
     ) -> Result<PromotionOutcome, PromotionError> {
-        self.prepare()?;
-        let _lock = PromotionLock::acquire(&self.root.join(".promotion.lock"))?;
-        self.recover_locked(key)?;
+        let locked = self.lock_and_recover(key)?;
+        locked.store.promote_locked(request, key_name, key)
+    }
 
-        let candidate_set = DeploymentSet::new(request.candidates.clone());
-        let mut problems = candidate_set.validate();
-        if !looks_like_timestamp(&request.published_at) {
-            problems.push(format!(
-                "publishedAt {:?} is not an ISO-8601 UTC timestamp",
-                request.published_at
-            ));
-        }
-        if let Some(expected) = &request.expected_base {
-            if !looks_like_id(expected) {
-                problems.push(format!(
-                    "expected base {:?} is not a sha256 deployment-set ID",
-                    expected
-                ));
-            }
-        }
-        let selected = match select_targets(&request.candidates, &request.hosts, &request.planes) {
-            Ok(selected) => selected,
-            Err(selection_problems) => {
-                problems.extend(selection_problems);
-                BTreeSet::new()
-            }
-        };
+    /// Takes the exclusive promotion lock and repairs the channel from the signed journal.
+    /// Everything that signs or moves the channel happens while the returned guard is alive,
+    /// which is how a multi-step caller (a staged rollout) stays on the one serialized
+    /// promotion boundary instead of growing a second one.
+    pub(crate) fn lock_and_recover(
+        &self,
+        key: &SigningKey,
+    ) -> Result<LockedStore<'_>, PromotionError> {
+        self.prepare()?;
+        let lock = PromotionLock::acquire(&self.root.join(".promotion.lock"))?;
+        self.recover_locked(key)?;
+        Ok(LockedStore {
+            store: self,
+            _lock: lock,
+        })
+    }
+
+    /// The transaction body of [`ReleaseStore::promote`]. The caller must hold the promotion
+    /// lock (a [`LockedStore`]); the function itself is unchanged by that split.
+    pub(crate) fn promote_locked(
+        &self,
+        request: &PromotionRequest,
+        key_name: &str,
+        key: &SigningKey,
+    ) -> Result<PromotionOutcome, PromotionError> {
+        let (candidate_set, problems, selected) = check_request(request);
         if !problems.is_empty() {
             return Ok(PromotionOutcome {
                 status: PromotionStatus::Rejected,
@@ -560,6 +566,9 @@ impl ReleaseStore {
             .map_err(|e| PromotionError::Trust(self.root.clone(), e))?;
         let release_path = self.release_path(&proposed_doc.deployment_set_id);
 
+        // A set promoted before (a revert, or a flip-flop of one host) reuses its immutable
+        // release file, including the parent it was first signed with. The journal record
+        // below carries the real previous release.
         let release_bytes = if release_path.exists() {
             let existing = read(&release_path)?;
             let existing_doc = verify_release_with_key(&existing, key)
@@ -645,13 +654,14 @@ impl ReleaseStore {
                 "signed release and promotion record name different deployment sets".to_string(),
             ));
         }
-        if doc.parent_deployment_set_id != record.previous_deployment_set_id {
-            return Err(PromotionError::Trust(
-                release_path,
-                "signed release parent and promotion record previous ID disagree".to_string(),
-            ));
-        }
-
+        // The signed release's `parentDeploymentSetId` is deliberately NOT compared with the
+        // record's `previousDeploymentSetId`. A release file is content-addressed, so promoting
+        // a set byte-identical to an earlier one (A -> B -> A, or one host flipping v1 -> v2
+        // -> v1) reuses the existing immutable file together with the parent it was first
+        // signed with, while the new journal record names the real previous release. The
+        // journal is the authority on history; `release_digest` already pins the exact
+        // release bytes, and `latest_record_with_key` enforces the contiguous chain of
+        // previous IDs.
         let channel = self.channel_path();
         let needs_repair = match fs::read(&channel) {
             Ok(current) => current != release_bytes,
@@ -672,7 +682,7 @@ impl ReleaseStore {
             .map(|(_, document)| document.deployment_set_id))
     }
 
-    fn read_current_with_key(
+    pub(crate) fn read_current_with_key(
         &self,
         key: &SigningKey,
     ) -> Result<Option<(Vec<u8>, ReleaseDocument)>, PromotionError> {
@@ -687,7 +697,7 @@ impl ReleaseStore {
         Ok(Some((bytes, doc)))
     }
 
-    fn read_release_with_key(
+    pub(crate) fn read_release_with_key(
         &self,
         id: &str,
         key: &SigningKey,
@@ -712,6 +722,12 @@ impl ReleaseStore {
         &self,
         key: &SigningKey,
     ) -> Result<Option<PromotionRecord>, PromotionError> {
+        Ok(self.journal_with_key(key)?.pop())
+    }
+
+    /// Every verified promotion record, oldest first. The whole journal is checked on each
+    /// read: signature, file name, contiguous generations and the chain of previous IDs.
+    fn journal_with_key(&self, key: &SigningKey) -> Result<Vec<PromotionRecord>, PromotionError> {
         let dir = self.root.join("promotions");
         let mut paths = fs::read_dir(&dir)
             .map_err(|e| PromotionError::Io(dir.clone(), e.to_string()))?
@@ -721,7 +737,7 @@ impl ReleaseStore {
             .collect::<Vec<_>>();
         paths.sort();
 
-        let mut latest: Option<PromotionRecord> = None;
+        let mut journal: Vec<PromotionRecord> = Vec::new();
         for path in paths {
             let bytes = read(&path)?;
             let envelope = SignedEnvelope::parse(&bytes)
@@ -757,7 +773,7 @@ impl ReleaseStore {
                     ),
                 ));
             }
-            match &latest {
+            match journal.last() {
                 None => {
                     if record.generation != 1 || record.previous_deployment_set_id.is_some() {
                         return Err(PromotionError::Trust(
@@ -784,13 +800,45 @@ impl ReleaseStore {
                     }
                 }
             }
-            latest = Some(record);
+            journal.push(record);
         }
-        Ok(latest)
+        Ok(journal)
+    }
+
+    /// For every deployment set the journal ever promoted, the NEWEST generation at which it
+    /// was promoted. A set promoted again later (a revert) takes its newest position, so the
+    /// number says how recent the last moment was at which that set was stable. A staged
+    /// rollout uses it to tell which of two requests was built against the older state.
+    pub(crate) fn newest_generations(
+        &self,
+        key: &SigningKey,
+    ) -> Result<BTreeMap<String, u64>, PromotionError> {
+        Ok(self
+            .journal_with_key(key)?
+            .into_iter()
+            .map(|record| (record.deployment_set_id, record.generation))
+            .collect())
     }
 
     fn channel_path(&self) -> PathBuf {
         self.root.join("channels/stable.json")
+    }
+
+    /// Generation of the newest promotion record, if there is one.
+    pub(crate) fn latest_generation(
+        &self,
+        key: &SigningKey,
+    ) -> Result<Option<u64>, PromotionError> {
+        Ok(self
+            .latest_record_with_key(key)?
+            .map(|record| record.generation))
+    }
+
+    /// Where the append-only signed logs of staged rollouts live. Not created by
+    /// [`ReleaseStore::prepare`]: an origin that never runs a staged rollout keeps exactly
+    /// the layout it has always had.
+    pub(crate) fn rollouts_dir(&self) -> PathBuf {
+        self.root.join("rollouts")
     }
 
     fn release_path(&self, id: &str) -> PathBuf {
@@ -837,6 +885,44 @@ impl Drop for PromotionLock {
             libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
         }
     }
+}
+
+/// A store whose promotion lock is held by this value. Dropping it releases the lock.
+pub(crate) struct LockedStore<'a> {
+    pub(crate) store: &'a ReleaseStore,
+    _lock: PromotionLock,
+}
+
+/// Everything about a request that can be judged without reading the origin: the candidate
+/// set, every problem found, and the selected host/plane leaves. Shared by promotion and by
+/// the staged rollout planner so both reject exactly the same malformed requests.
+pub(crate) fn check_request(
+    request: &PromotionRequest,
+) -> (DeploymentSet, Vec<String>, BTreeSet<(String, String)>) {
+    let candidate_set = DeploymentSet::new(request.candidates.clone());
+    let mut problems = candidate_set.validate();
+    if !looks_like_timestamp(&request.published_at) {
+        problems.push(format!(
+            "publishedAt {:?} is not an ISO-8601 UTC timestamp",
+            request.published_at
+        ));
+    }
+    if let Some(expected) = &request.expected_base {
+        if !looks_like_id(expected) {
+            problems.push(format!(
+                "expected base {:?} is not a sha256 deployment-set ID",
+                expected
+            ));
+        }
+    }
+    let selected = match select_targets(&request.candidates, &request.hosts, &request.planes) {
+        Ok(selected) => selected,
+        Err(selection_problems) => {
+            problems.extend(selection_problems);
+            BTreeSet::new()
+        }
+    };
+    (candidate_set, problems, selected)
 }
 
 fn validate_set(set: &DeploymentSet) -> Vec<String> {
@@ -1054,7 +1140,7 @@ fn compose_selected(
     composed
 }
 
-fn selection_already_present(
+pub(crate) fn selection_already_present(
     current: Option<&DeploymentSet>,
     candidate: &DeploymentSet,
     selected: &BTreeSet<(String, String)>,
@@ -1081,7 +1167,7 @@ fn selected_leaves_unchanged(
     })
 }
 
-fn write_immutable(path: &Path, bytes: &[u8], mode: u32) -> Result<(), PromotionError> {
+pub(crate) fn write_immutable(path: &Path, bytes: &[u8], mode: u32) -> Result<(), PromotionError> {
     let file_name = path
         .file_name()
         .expect("immutable path names a file")
@@ -1122,14 +1208,14 @@ fn write_immutable(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Promotion
     result
 }
 
-fn sync_dir(path: &Path) -> Result<(), PromotionError> {
+pub(crate) fn sync_dir(path: &Path) -> Result<(), PromotionError> {
     let dir =
         fs::File::open(path).map_err(|e| PromotionError::Io(path.to_path_buf(), e.to_string()))?;
     dir.sync_all()
         .map_err(|e| PromotionError::Io(path.to_path_buf(), e.to_string()))
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, PromotionError> {
+pub(crate) fn read(path: &Path) -> Result<Vec<u8>, PromotionError> {
     fs::read(path).map_err(|e| PromotionError::Io(path.to_path_buf(), e.to_string()))
 }
 
@@ -1137,7 +1223,7 @@ pub fn digest_id(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
-fn looks_like_id(value: &str) -> bool {
+pub(crate) fn looks_like_id(value: &str) -> bool {
     value
         .strip_prefix("sha256:")
         .map(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
