@@ -859,6 +859,44 @@ fn a_second_run_against_the_same_manifest_reports_already_current() {
         metrics
     );
     assert!(metrics.contains("nixdeploy_run_outcome{outcome=\"alreadyCurrent\"} 1\n"));
+
+    // Both runs record which source revision the active target came from, so the machine
+    // answers "which commit am I running?" without that commit being inside the closure.
+    let record: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            fixture
+                .dir
+                .join("receiver-state")
+                .join("converged-nixos.json"),
+        )
+        .expect("a converged run records its target"),
+    )
+    .unwrap();
+    assert_eq!(record["plane"], "nixos");
+    assert_eq!(record["target"], NEW_PATH);
+    assert_eq!(record["sourceRevision"], "rev-1");
+}
+
+#[test]
+fn a_refused_run_records_no_converged_revision() {
+    let fixture = Fixture::new("refused-no-record", None);
+    let config = fixture.config(Some(1), None, false);
+    let env = fixture.env(None);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    assert!(
+        matches!(outcome, Outcome::Refused { .. }),
+        "a one-byte ceiling must refuse, got {:?}",
+        outcome
+    );
+    assert!(
+        !fixture
+            .dir
+            .join("receiver-state")
+            .join("converged-nixos.json")
+            .exists(),
+        "a machine that did not become the target must not claim its revision"
+    );
 }
 
 #[test]

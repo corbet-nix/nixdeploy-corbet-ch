@@ -134,6 +134,32 @@ fn default_state_directory() -> PathBuf {
 
 const REJECTED_TARGET_STATE_VERSION: u32 = 1;
 const REIMAGE_OWED_STATE_VERSION: u32 = 1;
+const CONVERGED_STATE_VERSION: u32 = 1;
+
+/// What this plane last converged to, written on every run that ends `Converged` or
+/// `AlreadyCurrent`: the machine's own answer to "which source commit am I running?".
+///
+/// The closure cannot carry that answer without changing on every commit (a revision label
+/// inside the system makes every host's closure differ for every commit, so every host
+/// re-activates for a change that concerns one of them). The signed deployment set already
+/// names the source revision of every target; recording it HERE, after the receiver has
+/// positively observed that the target is the active closure, keeps the host the authority
+/// while letting identical closures stay identical across commits. A closure shared by several
+/// commits is then reported as the newest published commit that names it, which is true.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConvergedState {
+    version: u32,
+    plane: String,
+    target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deployment_set_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_revision: Option<String>,
+    recorded_at: u64,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -366,6 +392,50 @@ fn report(cfg: &ReceiverConfig, env: &dyn Env, outcome: &Outcome, measured: &Mea
 fn rejected_target_path(cfg: &ReceiverConfig) -> PathBuf {
     cfg.state_directory
         .join(format!("rejected-target-{}.json", cfg.plane.name))
+}
+
+fn converged_path(cfg: &ReceiverConfig) -> PathBuf {
+    cfg.state_directory
+        .join(format!("converged-{}.json", cfg.plane.name))
+}
+
+/// Records the converged target and its source revision (see `ConvergedState`). Reporting
+/// only, like metrics: a machine that converged and then could not write this file has still
+/// converged. A record that cannot be refreshed is removed instead, because a stale record
+/// names a commit this machine may no longer run, and "unknown" beats a wrong answer.
+fn record_converged(cfg: &ReceiverConfig, env: &dyn Env, target: &manifest::Target) {
+    let path = converged_path(cfg);
+    let state = ConvergedState {
+        version: CONVERGED_STATE_VERSION,
+        plane: cfg.plane.name.clone(),
+        target: target.store_path.clone(),
+        deployment_set_id: target.deployment_set_id.clone(),
+        source_repository: target
+            .artifact
+            .as_ref()
+            .map(|artifact| artifact.provenance.source.repository.clone()),
+        source_revision: target.source_revision.clone(),
+        recorded_at: env.now_unix(),
+    };
+    let written = serde_json::to_vec_pretty(&state)
+        .map_err(|e| format!("serializing converged state: {}", e))
+        .and_then(|mut bytes| {
+            bytes.push(b'\n');
+            atomicfile::write_atomic(&path, &bytes, 0o644)
+        });
+    if let Err(error) = written {
+        let removed = match fs::remove_file(&path) {
+            Ok(()) => "the previous record was removed".to_string(),
+            Err(e) if e.kind() == ErrorKind::NotFound => "there was no previous record".to_string(),
+            Err(e) => format!("the previous record could not be removed either: {}", e),
+        };
+        eprintln!(
+            "nixdeploy: recording {}: {}; {} -- the run's outcome is unchanged",
+            path.display(),
+            error,
+            removed
+        );
+    }
 }
 
 fn reimage_owed_path(cfg: &ReceiverConfig) -> PathBuf {
@@ -754,6 +824,7 @@ fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Out
                 detail,
             };
         }
+        record_converged(cfg, env, &target);
         return Outcome::AlreadyCurrent { rev: current };
     }
 
@@ -860,6 +931,7 @@ fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Out
                     };
                 }
             }
+            record_converged(cfg, env, &target);
             Outcome::Converged {
                 from: current,
                 to: target.store_path,
