@@ -239,6 +239,11 @@ pub struct Target {
     pub boot: Option<BootSpec>,
     /// Exact provenance and compatibility contract for the selected v4 artifact.
     pub artifact: Option<crate::release::Artifact>,
+    /// The source revision this target was built from, as the signed document states it: the
+    /// artifact's `provenance.source.revision` for v4, the document-wide opaque `revision` for
+    /// the transitional v3 reader. Carried so a converged machine can record which source
+    /// commit it runs without that commit having to be baked into the closure itself.
+    pub source_revision: Option<String>,
 }
 
 #[derive(Debug)]
@@ -408,6 +413,7 @@ pub(crate) fn verify_and_select(
         store_path: entry.target.clone(),
         boot: entry.boot.clone(),
         artifact: None,
+        source_revision: Some(doc.revision.clone()),
     })
 }
 
@@ -454,6 +460,7 @@ fn verify_release_and_select(
         identity: entry.identity.clone(),
         store_path: entry.artifact.target.clone(),
         boot,
+        source_revision: Some(entry.artifact.provenance.source.revision.clone()),
         artifact: Some(entry.artifact.clone()),
     })
 }
