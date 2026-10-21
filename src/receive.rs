@@ -61,6 +61,14 @@ pub struct ReceiverConfig {
     /// borrowing a login account's home.
     #[serde(default = "default_state_directory")]
     pub state_directory: PathBuf,
+    /// The key this receiver looks itself up by in the manifest's `hosts` map, when the
+    /// operator DECLARES it instead of letting it follow `gethostname(2)`. Absent (the
+    /// default) keeps the historical behaviour: the OS hostname is the key. A declared key
+    /// lets a machine keep one OS hostname and a different, deliberately chosen publication
+    /// identity (a rename of either never silently changes the other), and it is also the
+    /// name the machine's report is filed under.
+    #[serde(default)]
+    pub host_key: Option<String>,
     #[serde(default)]
     pub max_inplace_delta_bytes: Option<u64>,
     pub activation: activate::ActivationAdapter,
@@ -715,7 +723,12 @@ fn reject_and_rollback(
 /// run's outcome. Every early return here is a POSITIVE observation backing the `Outcome`
 /// it constructs -- see `outcome.rs`'s module doc for why that matters.
 fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Outcome {
-    let hostname = match env.hostname() {
+    let hostname = match cfg
+        .host_key
+        .as_ref()
+        .map(|k| Ok(k.clone()))
+        .unwrap_or_else(|| env.hostname())
+    {
         Ok(h) => h,
         Err(detail) => {
             return Outcome::Failed {
@@ -1222,6 +1235,14 @@ pub fn load_config(path: &Path) -> Result<ReceiverConfig, String> {
             "stateDirectory must be an absolute service-owned path, got {:?}",
             cfg.state_directory
         ));
+    }
+    if let Some(key) = cfg.host_key.as_deref() {
+        if key.is_empty() || key.chars().any(|c| c.is_whitespace() || c == '/') {
+            return Err(format!(
+                "hostKey must be a non-empty publication name without whitespace or '/', got {:?}",
+                key
+            ));
+        }
     }
     match cfg.plane.backend {
         Backend::HomeManager => {

@@ -594,6 +594,17 @@ in
     )
     "expected `report` to be rendered only when a URL is configured, without a null tokenFile")
 
+  (check "emission/config-file/renders-the-host-key-only-when-declared"
+    (
+      let
+        declared = configJsonOf (evalWith "nixos" (lib.recursiveUpdate receiverFixture {
+          nixdeploy.receiver.hostKey = "archlxc";
+        }));
+      in
+      declared.hostKey == "archlxc" && !(nixosConfig ? hostKey)
+    )
+    "expected `hostKey` to be rendered verbatim when set and omitted (never null) when unset")
+
   (check "emission/config-file/omits-optional-actuators-and-metrics-when-unset"
     (!(nixosConfig ? reimage)
       && !(nixosConfig ? bootRoleReconcile)

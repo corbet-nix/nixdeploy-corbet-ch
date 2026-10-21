@@ -660,6 +660,53 @@ fn a_published_manifest_drives_a_real_convergence() {
     assert!(metrics.contains("nixdeploy_run_timestamp_seconds 1785758400\n"));
 }
 
+/// A declared `hostKey` replaces the OS hostname as the manifest key: the machine is
+/// called something else by `gethostname(2)`, yet finds its own entry, and a key that is
+/// not in the manifest is NOT rescued by the matching OS hostname.
+#[test]
+fn a_declared_host_key_is_the_manifest_key_instead_of_the_os_hostname() {
+    let fixture = Fixture::new("host-key", None);
+    let config = fixture.config(Some(10_000), None, true);
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config).expect("read config")).expect("parse config");
+    document
+        .as_object_mut()
+        .expect("config object")
+        .insert("hostKey".to_string(), serde_json::json!("host-a"));
+    fs::write(
+        &config,
+        serde_json::to_vec_pretty(&document).expect("serialize"),
+    )
+    .expect("write");
+    let mut env = fixture.env(None);
+    env.hostname = "some-other-os-hostname".to_string();
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    assert!(
+        matches!(outcome, Outcome::Converged { .. }),
+        "the declared key host-a is in the manifest: {:?}",
+        outcome
+    );
+
+    document
+        .as_object_mut()
+        .expect("config object")
+        .insert("hostKey".to_string(), serde_json::json!("not-in-manifest"));
+    fs::write(
+        &config,
+        serde_json::to_vec_pretty(&document).expect("serialize"),
+    )
+    .expect("write");
+    let mut env = fixture.env(None);
+    env.hostname = "host-a".to_string();
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    assert!(
+        matches!(outcome, Outcome::Failed { .. }),
+        "an undeclared key must not fall back to the OS hostname: {:?}",
+        outcome
+    );
+}
+
 #[test]
 fn a_target_selected_before_switch_exit_4_is_rolled_back_not_converged() {
     let fixture = Fixture::new("partial-activation", None);

@@ -260,6 +260,9 @@ let
     healthGate = cfg.receiver.healthGate;
     nixBinary = cfg.receiver.nixBinary;
   }
+  // optionalAttrs (cfg.receiver.hostKey != null) {
+    inherit (cfg.receiver) hostKey;
+  }
   // optionalAttrs (cfg.receiver.reimage != null) {
     inherit (cfg.receiver) reimage;
   }
@@ -625,6 +628,23 @@ in
             some other way.
           '';
         };
+      };
+
+      hostKey = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "archlxc";
+        description = ''
+          The key this machine looks itself up by in the signed manifest's `hosts` map.
+          Null (the default) keeps the historical rule: the OS hostname from
+          `gethostname(2)`. Set it to DECLARE the publication identity, so the OS hostname
+          and the manifest key can differ on purpose and neither follows the other by
+          accident. It is also the name the activation report is filed under. The publisher
+          must publish an entry under exactly this key; a receiver whose key is missing from
+          the manifest fails the run (it never falls back to the OS hostname). It is
+          rendered into the JSON config only when set, so a binary that predates the field
+          ignores it and keeps using the hostname.
+        '';
       };
 
       stateDirectory = mkOption {
