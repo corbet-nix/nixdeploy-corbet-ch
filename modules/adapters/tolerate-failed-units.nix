@@ -18,7 +18,9 @@
 #   2. every currently failed system unit matches <ERE>;
 #   3. at least one of these explains the 4 (a failed user activation, a tolerated unit in the log, a failed tolerated
 #      unit): an unexplained status 4 is a failure.
-# An empty <ERE> tolerates no unit. A missing or empty log is no proof: refused.
+# An empty <ERE> tolerates no unit. A missing or empty log is no proof: refused. Every question to systemd must be
+# answered: a `list-units --failed` or `show` that fails, a `show` without its ActiveState line, and a snapshot without
+# its completion line (user-managers.nix) refuse, never read as "nothing failed" or "the manager is gone" (RV1 review 2).
 # NIXDEPLOY_SYSTEMCTL and NIXDEPLOY_ID override systemctl and id (tests).
 { pkgs }:
 pkgs.writeShellScript "nixdeploy-nixos-tolerate-failed-units" ''
@@ -80,19 +82,27 @@ pkgs.writeShellScript "nixdeploy-nixos-tolerate-failed-units" ''
     tolerated "$unit" || { say "status 4: $unit failed and is not a tolerated job instance"; exit 1; }
   done
 
-  failed="$("$systemctl" list-units --failed --plain --no-legend --no-pager | $awk '{print $1}')"
+  listing="$("$systemctl" list-units --failed --plain --no-legend --no-pager)" \
+    || { say "status 4: systemctl list-units --failed failed, the failed units are unknown: not tolerated"; exit 1; }
+  failed="$(printf '%s\n' "$listing" | $awk 'NF {print $1}')"
   for unit in $failed; do
     tolerated "$unit" || { say "status 4 with the failed unit $unit, which is not a tolerated job instance"; exit 1; }
   done
 
   gone=""
+  if [ -n "$users" ] && ! $grep -qx 'complete' "$snapshot" 2>/dev/null; then
+    say "user activations failed ($(printf '%s ' $users)) and the snapshot of the managers before the switch is incomplete: not tolerated"
+    exit 1
+  fi
   for user in $users; do
     uid="$("$id" -u "$user" 2>/dev/null)" || { say "user activation for $user failed and $user has no uid"; exit 1; }
     unit="user@$uid.service"
-    set -- $("$systemctl" show -p ActiveState -p InvocationID "$unit" 2>/dev/null \
-      | $awk -F= '$1 == "ActiveState" {s = $2} $1 == "InvocationID" {i = $2} END {print (s == "" ? "inactive" : s), i}')
-    state="$1" now="''${2:-}"
-    before="$($awk -v u="$unit" '$1 == u {print $2}' "$snapshot" 2>/dev/null)"
+    shown="$("$systemctl" show -p ActiveState -p InvocationID "$unit")" \
+      || { say "user activation for $user failed and systemctl show $unit failed: not tolerated"; exit 1; }
+    state="$(printf '%s\n' "$shown" | $sed -n 's/^ActiveState=//p')"
+    now="$(printf '%s\n' "$shown" | $sed -n 's/^InvocationID=//p')"
+    [ -n "$state" ] || { say "user activation for $user failed and systemctl show $unit named no ActiveState: not tolerated"; exit 1; }
+    before="$($awk -v u="$unit" '$1 == u {print $2}' "$snapshot")"
     case "$state" in
       inactive|deactivating) gone="$gone $user ($state)" ;;
       active|activating|reloading)

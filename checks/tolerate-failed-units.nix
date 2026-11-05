@@ -19,11 +19,16 @@ let
     grep -qx 'Error: Failed to open dbus connection' $out || { echo "ng's message changed:"; cat $out; exit 1; }
     grep -q 'Connection refused' $out || { echo "ng's cause changed:"; cat $out; exit 1; }
   '';
-  # state in $FAKE: failed (list-units --failed), show-<unit> (show output; absent = inactive)
+  # state in $FAKE: failed (list-units --failed), show-<unit> (show output; absent = inactive); FAKE_BROKEN=failed|show
+  # makes that call fail the way systemctl does when the bus does not answer (exit 1, a message, no output)
   fakeSystemctl = pkgs.writeShellScript "fake-systemctl" ''
     case "$*" in
-      *"--failed"*) cat "$FAKE/failed" 2>/dev/null ;;
-      show*) for u; do :; done; cat "$FAKE/show-$u" 2>/dev/null || printf 'ActiveState=inactive\nInvocationID=\n' ;;
+      *"--failed"*)
+        [ "''${FAKE_BROKEN:-}" != failed ] || { echo "Failed to connect to bus: Connection timed out" >&2; exit 1; }
+        cat "$FAKE/failed" 2>/dev/null ;;
+      show*)
+        [ "''${FAKE_BROKEN:-}" != show ] || { echo "Failed to connect to bus: Connection timed out" >&2; exit 1; }
+        for u; do :; done; cat "$FAKE/show-$u" 2>/dev/null || printf 'ActiveState=inactive\nInvocationID=\n' ;;
     esac
   '';
   fakeId = pkgs.writeShellScript "fake-id" ''
@@ -37,7 +42,7 @@ pkgs.runCommand "nixdeploy-tolerate-failed-units" { } ''
   b=fleet-render@$(printf 'b%.0s' $(seq 40)).service
   log=$TMPDIR/switch.log snap=$TMPDIR/managers
   fail() { echo "FAIL: $*"; exit 1; }
-  reset() { rm -rf "$FAKE"; mkdir -p "$FAKE"; : > "$FAKE/failed"; echo 'user@0.service aaaa' > "$snap"; }
+  reset() { rm -rf "$FAKE"; mkdir -p "$FAKE"; : > "$FAKE/failed"; printf '%s\n' 'user@0.service aaaa' complete > "$snap"; }
   manager() { printf 'ActiveState=%s\nInvocationID=%s\n' "$2" "$3" > "$FAKE/show-user@$1.service"; }
   failed() { printf '%s loaded failed failed x\n' "$@" > "$FAKE/failed"; }
   head_() { printf '%s\n' "activating the configuration..." "setting up /etc..."; }
@@ -78,8 +83,8 @@ pkgs.runCommand "nixdeploy-tolerate-failed-units" { } ''
   manager 0 deactivating aaaa; ok "the manager stopping"
   manager 0 active bbbb; ok "a new manager (another InvocationID)"
   manager 0 active aaaa; no "the same manager still running"
-  : > "$snap"; manager 0 active cccc; ok "a manager started during the switch"
-  echo 'user@0.service aaaa' > "$snap"; manager 0 inactive ""
+  echo complete > "$snap"; manager 0 active cccc; ok "a manager started during the switch"
+  printf '%s\n' 'user@0.service aaaa' complete > "$snap"; manager 0 inactive ""
   failed "$a"; ok "a gone manager and a failed tolerated instance"
   failed sshd.service; no "a gone manager and a failed host unit"
   : > "$FAKE/failed"
@@ -97,9 +102,24 @@ pkgs.runCommand "nixdeploy-tolerate-failed-units" { } ''
   no "a warning for another user than the open block"
   block nobody failed > "$log"; no "a user without uid"
   { head_; block root failed; block alice failed; tail_; } > "$log"
-  echo 'user@1000.service dddd' >> "$snap"; manager 1000 active dddd
+  printf '%s\n' 'user@0.service aaaa' 'user@1000.service dddd' complete > "$snap"; manager 1000 active dddd
   no "root gone but alice's manager still the same"
   manager 1000 inactive ""; ok "both managers gone"
+  # systemd that does not answer is never read as "nothing failed" or "the manager is gone" (RV1 review 2)
+  printf '%s\n' 'user@0.service aaaa' complete > "$snap"; { head_; block root failed; tail_; } > "$log"
+  manager 0 active aaaa
+  FAKE_BROKEN=show no "the same manager, but systemctl show fails"
+  manager 0 inactive ""
+  FAKE_BROKEN=show no "a gone manager, but systemctl show fails"
+  printf 'InvocationID=\n' > "$FAKE/show-user@0.service"; no "systemctl show names no ActiveState"
+  manager 0 active aaaa; : > "$snap"; no "an empty snapshot (it could not be taken)"
+  echo 'user@0.service aaaa' > "$snap"; no "a snapshot without its completion line"
+  printf '%s\n' 'user@0.service aaaa' complete > "$snap"; manager 0 inactive ""; failed nginx.service
+  FAKE_BROKEN=failed no "a gone manager, nginx failed, and list-units --failed fails"
+  : > "$FAKE/failed"; FAKE_BROKEN=failed no "a gone manager and list-units --failed fails"
+  ok "the same without the broken call: tolerated"
+  { head_; tail_; echo "warning: the following units failed: $a"; } > "$log"; failed "$a"
+  FAKE_BROKEN=failed no "a tolerated instance, but list-units --failed fails"
   : > "$log"; no "an empty log"
   rm -f "$log"; no "no log"
   echo ok; touch $out

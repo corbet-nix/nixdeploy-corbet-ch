@@ -25,8 +25,12 @@ let
   fakeSystemctl = pkgs.writeShellScript "fake-systemctl" ''
     case "$*" in
       *"--failed"*) cat "$FAKE/failed" 2>/dev/null ;;
-      list-units*) cat "$FAKE/units" 2>/dev/null ;;
-      show*) for u; do :; done; cat "$FAKE/show-$u" 2>/dev/null || printf 'ActiveState=inactive\nInvocationID=\n' ;;
+      list-units*)
+        [ "''${FAKE_BROKEN:-}" != units ] || { echo "Failed to connect to bus: Connection timed out" >&2; exit 1; }
+        cat "$FAKE/units" 2>/dev/null ;;
+      show*)
+        [ "''${FAKE_BROKEN:-}" != show ] || { echo "Failed to connect to bus: Connection timed out" >&2; exit 1; }
+        for u; do :; done; cat "$FAKE/show-$u" 2>/dev/null || printf 'ActiveState=inactive\nInvocationID=\n' ;;
     esac
   '';
   # a NixOS closure stand-in: its switch prints ng's parent lines around ng's real child output on stderr, one line on
@@ -36,6 +40,12 @@ let
     cat > $out/bin/switch-to-configuration <<'EOF'
     #!${pkgs.bash}/bin/bash
     echo "to stdout"
+    # with $FAKE_HOLD set, a first line, then wait until the test has seen it on stderr (the switch is still running)
+    if [ -n "''${FAKE_HOLD:-}" ]; then
+      echo "early line" >&2
+      for _ in $(seq 100); do [ -e "$FAKE_HOLD" ] && break; sleep 0.1; done
+      [ -e "$FAKE_HOLD" ] || { echo "never released" >&2; exit 9; }
+    fi
     printf '%s\n' "activating the configuration..." "setting up /etc..." "reloading user units for root..." >&2
     cat ${ngChildRefused} >&2
     printf '%s\n' "warning: user activation for root failed" "restarting sysinit-reactivation.target" >&2
@@ -60,6 +70,7 @@ pkgs.runCommand "nixdeploy-user-managers" { } ''
   grep -qx 'to stdout' out || fail "switch: stdout not passed on"
   ! grep -q 'to stdout' work/switch.log || fail "switch: stdout must not be judged"
   grep -qx 'user@0.service aaaa' work/managers || fail "switch: snapshot missing"
+  [ "$(tail -n 1 work/managers)" = complete ] || fail "switch: the snapshot ends with its completion line"
   # the two halves fit: what this switch wrote is what the judgement reads (root's manager gone meanwhile)
   manager 0 inactive ""
   ${tolerate} "" work/switch.log work/managers 2>/dev/null || fail "switch then judge: a gone manager is tolerated"
@@ -71,5 +82,28 @@ pkgs.runCommand "nixdeploy-user-managers" { } ''
   [ "$status" = 4 ] && [ ! -e work/switch.log ] || fail "switch without a writable log: the switch runs, no log"
   chmod u+w work
 
+  # the snapshot fails closed: a systemctl that does not answer leaves no completion line and status 1
+  status=0; ${managers} snapshot > snap 2>/dev/null || status=$?
+  [ "$status" = 0 ] && [ "$(tail -n 1 snap)" = complete ] || fail "snapshot: complete when systemd answers"
+  status=0; FAKE_BROKEN=units ${managers} snapshot > snap 2>/dev/null || status=$?
+  [ "$status" = 1 ] && ! grep -qx complete snap || fail "snapshot: list-units fails -> status 1, no completion line"
+  status=0; FAKE_BROKEN=show ${managers} snapshot > snap 2>/dev/null || status=$?
+  [ "$status" = 1 ] && ! grep -qx complete snap || fail "snapshot: show fails -> status 1, no completion line"
+  printf 'InvocationID=x\n' > "$FAKE/show-user@0.service"; status=0; ${managers} snapshot > snap 2>/dev/null || status=$?
+  [ "$status" = 1 ] && ! grep -qx complete snap || fail "snapshot: show without ActiveState -> status 1"
+  manager 0 active aaaa
+  status=0; FAKE_BROKEN=units ${managers} switch ${fakeTarget} work > /dev/null 2>&1 || status=$?
+  [ "$status" = 4 ] && ! grep -qx complete work/managers || fail "switch with a failed snapshot: the switch runs, the snapshot is incomplete"
+
+  # the switch's stderr reaches stderr WHILE it runs (a wedged switch is visible): the fake switch holds until the
+  # test has read its first line from stderr
+  rm -f hold err2; status=0
+  ( FAKE_HOLD=$PWD/hold exec ${managers} switch ${fakeTarget} work > /dev/null 2> err2 ) & pid=$!
+  for _ in $(seq 100); do grep -qx 'early line' err2 2>/dev/null && break; sleep 0.1; done
+  grep -qx 'early line' err2 || fail "switch: stderr is not followed live"
+  touch hold; wait "$pid" || status=$?
+  [ "$status" = 4 ] || fail "switch: the held switch ends with its status ($status)"
+  [ "$(grep -c 'early line' err2)" = 1 ] || fail "switch: each line reaches stderr once"
+  grep -qx 'warning: user activation for root failed' err2 || fail "switch: the rest follows after the hold"
   echo ok; touch $out
 ''
