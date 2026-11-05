@@ -119,6 +119,8 @@ struct TestEnv {
     /// Every pause the receiver asked for (the retry of a failed activation), recorded instead
     /// of slept through.
     pauses: RefCell<Vec<Duration>>,
+    /// Run at each pause: how a test changes the world while the receiver waits to retry.
+    on_pause: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl Env for TestEnv {
@@ -156,6 +158,9 @@ impl Env for TestEnv {
 
     fn pause(&self, duration: Duration) {
         self.pauses.borrow_mut().push(duration);
+        if let Some(hook) = self.on_pause.borrow().as_ref() {
+            hook();
+        }
     }
 }
 
@@ -666,6 +671,7 @@ impl Fixture {
             delta_calls: RefCell::new(0),
             store_error: None,
             pauses: RefCell::new(Vec::new()),
+            on_pause: RefCell::new(None),
         }
     }
 
@@ -688,6 +694,29 @@ impl Drop for Fixture {
 /// nothing here writes to, so exec'ing it cannot race a freshly-written script file the way
 /// a generated temp executable can (a real, reproducible `ETXTBSY` during this crate's
 /// development).
+/// Publishes the fixture's manifest again, naming `target` for host-a's plane instead of NEW_PATH
+/// (signed with the same key, revision "rev-2"): the pointer moving while a receiver waits.
+fn republish(dir: &Path, manifest: &Path, target: &str) {
+    let targets_file = dir.join("targets.json");
+    let targets = fs::read_to_string(&targets_file).expect("read targets");
+    let moved = dir.join("targets-moved.json");
+    fs::write(&moved, targets.replace(NEW_PATH, target)).expect("write moved targets");
+    publish(
+        &PublishArgs {
+            targets_file: moved,
+            base_manifest: None,
+            hosts: Default::default(),
+            planes: Default::default(),
+            revision: "rev-2".to_string(),
+            built_at: Some("2026-08-03T12:05:00Z".to_string()),
+            signing_key_file: dir.join("signing.key"),
+            out: manifest.to_path_buf(),
+        },
+        0,
+    )
+    .expect("republish");
+}
+
 fn sh(body: &str) -> String {
     format!("/bin/sh -c '{}'", body)
 }
@@ -887,10 +916,137 @@ fn a_transient_switch_failure_is_retried_once_and_converges_unpinned() {
         vec![nixdeploy::receive::ACTIVATION_RETRY_PAUSE]
     );
 
+    let record = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(receiver_state.join("converged-nixos.json")).unwrap())
+            .unwrap()
+    };
+    let note = record()["convergedAfterRetry"].clone();
+    assert!(
+        note["firstFailure"]
+            .as_str()
+            .is_some_and(|f| f.contains("exited 4 (non-zero)")),
+        "the converged record says the target needed the retry: {note}"
+    );
+
     let again = nixdeploy::receive::run_with(&config, &env);
     assert!(
         matches!(again, Outcome::AlreadyCurrent { .. }),
         "the next tick finds the target current and unpinned: {again:?}"
+    );
+    assert_eq!(
+        record()["convergedAfterRetry"],
+        note,
+        "an already-current run of the same target keeps the note"
+    );
+}
+
+#[test]
+fn a_pointer_that_moves_during_the_pause_is_followed_not_retried() {
+    let fixture = Fixture::new("pointer-moved", None);
+    let (config, receiver_state, attempts, _pin_seen, rollbacks, _health_attempts) =
+        fixture.flaky_activation_config(1);
+    let env = fixture.env(None);
+    let (dir, manifest) = (fixture.dir.clone(), fixture.manifest.clone());
+    // during the pause the publisher points host-a back at the closure it runs
+    *env.on_pause.borrow_mut() = Some(Box::new(move || republish(&dir, &manifest, OLD_PATH)));
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    match &outcome {
+        Outcome::AlreadyCurrent { rev } => assert_eq!(rev, OLD_PATH),
+        other => panic!("the run must start over for the new pointer, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(&attempts).unwrap(),
+        "x",
+        "the old target is not retried once the manifest names another one"
+    );
+    assert_eq!(fs::read_to_string(&rollbacks).unwrap(), "r");
+    assert_eq!(fixture.current_path(), OLD_PATH);
+    let pin = fs::read_to_string(receiver_state.join("rejected-target-nixos.json"))
+        .expect("the failed old target stays pinned");
+    assert!(pin.contains(NEW_PATH), "pin was: {pin}");
+}
+
+#[test]
+fn a_manifest_that_cannot_be_verified_after_the_pause_ends_the_run_unpinned() {
+    let fixture = Fixture::new("recheck-unverified", None);
+    let (config, receiver_state, attempts, _pin_seen, _rollbacks, _health_attempts) =
+        fixture.flaky_activation_config(1);
+    let env = fixture.env(None);
+    let manifest = fixture.manifest.clone();
+    *env.on_pause.borrow_mut() = Some(Box::new(move || {
+        fs::remove_file(&manifest).expect("remove manifest");
+    }));
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::Manifest);
+            assert!(
+                detail.contains("could not be verified again"),
+                "detail was: {detail}"
+            );
+            assert!(detail.contains("not pinned"), "detail was: {detail}");
+        }
+        other => panic!("an unverifiable manifest after the pause must end the run, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(&attempts).unwrap(),
+        "x",
+        "no retry without a verified pointer"
+    );
+    assert_eq!(fixture.current_path(), OLD_PATH);
+    assert!(
+        !receiver_state.join("rejected-target-nixos.json").exists(),
+        "the machine is exactly back on the old closure: a network failure must not condemn the target"
+    );
+}
+
+#[test]
+fn a_pin_that_cannot_be_lifted_after_a_successful_retry_fails_closed() {
+    let fixture = Fixture::new("pin-stuck", None);
+    let (config, receiver_state, attempts, _pin_seen, _rollbacks, health_attempts) =
+        fixture.flaky_activation_config(1);
+    let env = fixture.env(None);
+    // root ignores directory permissions: then this failure cannot be staged here
+    fs::set_permissions(&receiver_state, fs::Permissions::from_mode(0o555)).unwrap();
+    let writable = fs::write(receiver_state.join("probe"), b"").is_ok();
+    fs::set_permissions(&receiver_state, fs::Permissions::from_mode(0o755)).unwrap();
+    if writable {
+        eprintln!("skipped: running as root, a read-only directory does not stop removals");
+        return;
+    }
+    let state_dir = receiver_state.clone();
+    // the pin is in place while the receiver waits; then its directory stops accepting removals
+    *env.on_pause.borrow_mut() = Some(Box::new(move || {
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    }));
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    fs::set_permissions(&receiver_state, fs::Permissions::from_mode(0o755)).unwrap();
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::State);
+            assert!(
+                detail.contains("could not be lifted (twice"),
+                "detail was: {detail}"
+            );
+        }
+        other => panic!("a pin that cannot be lifted must fail closed, got {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(&attempts).unwrap(), "xx");
+    assert_eq!(
+        fixture.current_path(),
+        NEW_PATH,
+        "the retried target is active"
+    );
+    assert!(
+        receiver_state.join("rejected-target-nixos.json").exists(),
+        "and still pinned"
+    );
+    assert!(
+        !health_attempts.exists(),
+        "no health gate after a state failure"
     );
 }
 
@@ -1139,6 +1295,10 @@ fn a_second_run_against_the_same_manifest_reports_already_current() {
     assert_eq!(record["plane"], "nixos");
     assert_eq!(record["target"], NEW_PATH);
     assert_eq!(record["sourceRevision"], "rev-1");
+    assert!(
+        record.get("convergedAfterRetry").is_none(),
+        "a clean convergence carries no retry note: {record}"
+    );
 }
 
 #[test]

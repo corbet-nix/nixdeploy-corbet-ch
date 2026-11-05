@@ -181,6 +181,30 @@ struct ConvergedState {
     #[serde(skip_serializing_if = "Option::is_none")]
     source_revision: Option<String>,
     recorded_at: u64,
+    /// Present when this target became active only through the retry of a failed activation, and
+    /// kept by every already-current run of the same target: a host that always needs the retry
+    /// must not look like one that converges cleanly (metrics read it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    converged_after_retry: Option<RetryRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetryRecord {
+    /// How the first activation failed.
+    first_failure: String,
+    /// UNIX seconds of the retry that completed it.
+    at: u64,
+}
+
+/// What `record_converged` writes about a retry.
+enum RetryNote<'a> {
+    /// This run activated the target at the first attempt.
+    None,
+    /// This run activated the target only through the retry; the first attempt failed like this.
+    Retried(&'a str),
+    /// The target was already current: keep the note the record has for this same target.
+    KeepForSameTarget,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -468,8 +492,25 @@ fn converged_path(cfg: &ReceiverConfig) -> PathBuf {
 /// only, like metrics: a machine that converged and then could not write this file has still
 /// converged. A record that cannot be refreshed is removed instead, because a stale record
 /// names a commit this machine may no longer run, and "unknown" beats a wrong answer.
-fn record_converged(cfg: &ReceiverConfig, env: &dyn Env, target: &manifest::Target) {
+fn record_converged(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    target: &manifest::Target,
+    retry: RetryNote,
+) {
     let path = converged_path(cfg);
+    let converged_after_retry = match retry {
+        RetryNote::None => None,
+        RetryNote::Retried(first_failure) => Some(RetryRecord {
+            first_failure: first_failure.to_string(),
+            at: env.now_unix(),
+        }),
+        RetryNote::KeepForSameTarget => fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ConvergedState>(&bytes).ok())
+            .filter(|previous| previous.target == target.store_path)
+            .and_then(|previous| previous.converged_after_retry),
+    };
     let state = ConvergedState {
         version: CONVERGED_STATE_VERSION,
         plane: cfg.plane.name.clone(),
@@ -481,6 +522,7 @@ fn record_converged(cfg: &ReceiverConfig, env: &dyn Env, target: &manifest::Targ
             .map(|artifact| artifact.provenance.source.repository.clone()),
         source_revision: target.source_revision.clone(),
         recorded_at: env.now_unix(),
+        converged_after_retry,
     };
     let written = serde_json::to_vec_pretty(&state)
         .map_err(|e| format!("serializing converged state: {}", e))
@@ -812,22 +854,78 @@ fn attempt_activation(cfg: &ReceiverConfig, target: &str) -> AttemptResult {
     }
 }
 
+/// How `activate_with_retry` ended.
+enum ActivationRun {
+    /// The target is active and its activation completed (the health gate still follows).
+    /// `retried` holds the first attempt's failure when only the retry completed it.
+    Activated { retried: Option<String> },
+    /// The run's final outcome.
+    Ended(Outcome),
+    /// The first activation failed and was rolled back exactly (the target stays pinned), and after
+    /// the pause the verified manifest names another target: this run starts over for that one.
+    PointerMoved { detail: String },
+}
+
+/// Lifts a pin after a successful retry. One more try if the first removal fails; then loudly
+/// fails closed (the pin stays, the next run reports the target active despite it).
+fn lift_pin_after_retry(
+    cfg: &ReceiverConfig,
+    target: &str,
+    first_failure: &str,
+) -> Result<(), Outcome> {
+    let first = match clear_rejected_target(cfg) {
+        Ok(()) => return Ok(()),
+        Err(detail) => detail,
+    };
+    eprintln!(
+        "nixdeploy: receive: lifting the pin of {:?} failed ({}); trying once more",
+        target, first
+    );
+    match clear_rejected_target(cfg) {
+        Ok(()) => Ok(()),
+        Err(second) => {
+            eprintln!(
+                "nixdeploy: receive: ERROR: the retry activated {:?}, but its pin {} cannot be removed \
+                 ({}; {}): the next run will report the active target as rejected until the pin is \
+                 removed by hand",
+                target,
+                rejected_target_path(cfg).display(),
+                first,
+                second
+            );
+            Err(Outcome::Failed {
+                stage: Stage::State,
+                detail: format!(
+                    "the retry activated {:?} after a failed first activation ({}), but its pin could \
+                     not be lifted (twice: {}; {})",
+                    target, first_failure, first, second
+                ),
+            })
+        }
+    }
+}
+
 /// Activates `target`. After a failed activation whose actuator ran, the target is pinned and
 /// rolled back exactly as `reject_and_rollback` does; only when that rollback is exact, the pin
-/// is written and `retryFailedActivation` is on (the default), the receiver pauses (`ACTIVATION_RETRY_PAUSE`) and activates the SAME target once
-/// more. The pin stays in place through the retry, so a crash anywhere in between leaves the
-/// target pinned; it is lifted only when the retry activates the target. A retry that fails too
-/// ends as a first failure did before this retry existed: rejected, pinned, rolled back. `Ok` is
-/// a completed activation (the health gate still follows); `Err` is the run's final outcome.
+/// is written and `retryFailedActivation` is on (the default), the receiver pauses
+/// (`ACTIVATION_RETRY_PAUSE`), fetches and verifies the manifest again (`recheck`), and activates
+/// the SAME target once more if the manifest still names it. A manifest that names another target
+/// now ends this attempt (`PointerMoved`: the caller starts over for the new pointer); a manifest
+/// that cannot be verified now ends the run with the pin lifted (the machine is exactly back on
+/// `previous`, the next run starts over). The pin stays in place through the retry, so a crash
+/// anywhere in between leaves the target pinned; it is lifted only when the retry activates the
+/// target. A retry that fails too ends as a first failure did before this retry existed:
+/// rejected, pinned, rolled back.
 fn activate_with_retry(
     cfg: &ReceiverConfig,
     env: &dyn Env,
     target: &str,
     previous: &str,
-) -> Result<(), Outcome> {
+    recheck: &dyn Fn() -> Result<String, String>,
+) -> ActivationRun {
     let first_failure = match attempt_activation(cfg, target) {
-        AttemptResult::Succeeded => return Ok(()),
-        AttemptResult::NotStarted(outcome) => return Err(outcome),
+        AttemptResult::Succeeded => return ActivationRun::Activated { retried: None },
+        AttemptResult::NotStarted(outcome) => return ActivationRun::Ended(outcome),
         AttemptResult::Failed(detail) => detail,
     };
 
@@ -838,7 +936,7 @@ fn activate_with_retry(
         Ok(Some(rb)) if rb.raw.succeeded() && rb.observed_path == previous
     );
     if !cfg.retry_failed_activation || pin_result.is_err() || !exact {
-        return Err(rejection_outcome(
+        return ActivationRun::Ended(rejection_outcome(
             cfg,
             target,
             previous,
@@ -857,34 +955,63 @@ fn activate_with_retry(
     );
     env.pause(ACTIVATION_RETRY_PAUSE);
 
+    // The pointer may have moved during the pause: retry only what the verified manifest names now.
+    match recheck() {
+        Ok(now) if now == target => {}
+        Ok(now) => {
+            let detail = format!(
+                "activating {:?} failed ({}) and was rolled back exactly to {:?} (it stays \
+                 pinned); after the pause the verified manifest names {:?}",
+                target, first_failure, previous, now
+            );
+            eprintln!(
+                "nixdeploy: receive: {}; no retry, the run starts over for the new target",
+                detail
+            );
+            return ActivationRun::PointerMoved { detail };
+        }
+        Err(error) => {
+            let lifted = match clear_rejected_target(cfg) {
+                Ok(()) => "the target is not pinned, the next run starts over".to_string(),
+                Err(detail) => format!("its pin could not be lifted either: {}", detail),
+            };
+            return ActivationRun::Ended(Outcome::Failed {
+                stage: Stage::Manifest,
+                detail: format!(
+                    "activating {:?} failed ({}) and was rolled back exactly to {:?}; after the \
+                     pause the manifest could not be verified again ({}), so it was not retried; {}",
+                    target, first_failure, previous, error, lifted
+                ),
+            });
+        }
+    }
+
     match attempt_activation(cfg, target) {
         AttemptResult::Succeeded => {
-            if let Err(detail) = clear_rejected_target(cfg) {
-                return Err(Outcome::Failed {
-                    stage: Stage::State,
-                    detail: format!(
-                        "the retry activated {:?} after a failed first activation ({}), but \
-                         its pin could not be lifted: {}",
-                        target, first_failure, detail
-                    ),
-                });
+            if let Err(outcome) = lift_pin_after_retry(cfg, target, &first_failure) {
+                return ActivationRun::Ended(outcome);
             }
             eprintln!(
-                "nixdeploy: receive: the retry activated {:?}; its pin is lifted",
-                target
+                "nixdeploy: receive: converged after a retry: {:?} (the first activation failed: {}); \
+                 its pin is lifted",
+                target, first_failure
             );
-            Ok(())
+            ActivationRun::Activated {
+                retried: Some(first_failure),
+            }
         }
-        AttemptResult::NotStarted(Outcome::Failed { stage, detail }) => Err(Outcome::Failed {
-            stage,
-            detail: format!(
-                "{}; the first activation had failed ({}) and was rolled back exactly to {:?}; \
-                 the target stays pinned",
-                detail, first_failure, previous
-            ),
-        }),
-        AttemptResult::NotStarted(outcome) => Err(outcome),
-        AttemptResult::Failed(second) => Err(reject_and_rollback(
+        AttemptResult::NotStarted(Outcome::Failed { stage, detail }) => {
+            ActivationRun::Ended(Outcome::Failed {
+                stage,
+                detail: format!(
+                    "{}; the first activation had failed ({}) and was rolled back exactly to {:?}; \
+                     the target stays pinned",
+                    detail, first_failure, previous
+                ),
+            })
+        }
+        AttemptResult::NotStarted(outcome) => ActivationRun::Ended(outcome),
+        AttemptResult::Failed(second) => ActivationRun::Ended(reject_and_rollback(
             cfg,
             env,
             target,
@@ -902,6 +1029,18 @@ fn activate_with_retry(
 /// run's outcome. Every early return here is a POSITIVE observation backing the `Outcome`
 /// it constructs -- see `outcome.rs`'s module doc for why that matters.
 fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Outcome {
+    converge_following(cfg, env, measured, true)
+}
+
+/// `converge`, once; `follow` says whether a pointer that moved during a retry's pause may start
+/// one fresh pass for the new target (it may once per run: a pointer that moves again during that
+/// pass is left to the next run).
+fn converge_following(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    measured: &mut Measured,
+    follow: bool,
+) -> Outcome {
     let hostname = match cfg
         .host_key
         .as_ref()
@@ -1067,7 +1206,7 @@ fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Out
                 detail,
             };
         }
-        record_converged(cfg, env, &target);
+        record_converged(cfg, env, &target, RetryNote::KeepForSameTarget);
         return Outcome::AlreadyCurrent { rev: current };
     }
 
@@ -1110,9 +1249,33 @@ fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Out
         return route_over_ceiling(cfg, env, measured, &target, computed.bytes, ceiling);
     }
 
-    if let Err(outcome) = activate_with_retry(cfg, env, &target.store_path, &current) {
-        return outcome;
-    }
+    let recheck = || {
+        manifest::fetch_and_verify(
+            env.fetcher(),
+            &cfg.manifest.url,
+            &cfg.manifest.public_key,
+            &hostname,
+            &cfg.plane.name,
+        )
+        .map(|t| t.store_path)
+        .map_err(|e| e.to_string())
+    };
+    let retried = match activate_with_retry(cfg, env, &target.store_path, &current, &recheck) {
+        ActivationRun::Activated { retried } => retried,
+        ActivationRun::Ended(outcome) => return outcome,
+        ActivationRun::PointerMoved { detail } => {
+            if follow {
+                return converge_following(cfg, env, measured, false);
+            }
+            return Outcome::Failed {
+                stage: Stage::Activate,
+                detail: format!(
+                    "{}; the pointer already moved once during this run, the next run follows it",
+                    detail
+                ),
+            };
+        }
+    };
 
     match activate::run_health_gate(&cfg.health_gate) {
         activate::HealthGateOutcome::Passed => {
@@ -1128,7 +1291,11 @@ fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Out
                     };
                 }
             }
-            record_converged(cfg, env, &target);
+            let note = match retried.as_deref() {
+                Some(first_failure) => RetryNote::Retried(first_failure),
+                None => RetryNote::None,
+            };
+            record_converged(cfg, env, &target, note);
             Outcome::Converged {
                 from: current,
                 to: target.store_path,
