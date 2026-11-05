@@ -182,17 +182,13 @@ let
       exit 0
     fi
 
-    # Exit 4 = "the target is selected, some unit jobs failed". When every failed unit is a
-    # job-instance unit the operator declared as not part of the host's health (CI
-    # publication templates and the like), the switch itself succeeded: log it, count success.
-    if [ "$current" = "$target" ] && [ "$switch_status" -eq 4 ] && ${tolerateScript} '${tolerateRe}'; then
-      exit 0
-    fi
-
-    # Exit 4 because a user activation could not reach a user manager that stopped (or was replaced)
-    # during the switch: nothing is left to reload there, the system part is complete (logged).
+    # Exit 4 = "the target is selected, some unit jobs failed". It counts as success only when the
+    # switch's own report and the machine agree that nothing but tolerated job instances
+    # (nixdeploy.nixos.tolerateFailedUnits: CI publication templates and the like) and the user
+    # activations of managers that stopped or were replaced during the switch failed
+    # (tolerate-failed-units.nix, logged). Without the switch log there is no such proof.
     if [ "$current" = "$target" ] && [ "$switch_status" -eq 4 ] && [ -n "$work" ] \
-      && ${userManagers} judge "$work/switch.log" "$work/managers" '${tolerateRe}'; then
+      && ${tolerateScript} '${tolerateRe}' "$work/switch.log" "$work/managers"; then
       exit 0
     fi
 
@@ -248,8 +244,11 @@ in
     example = [ "^fleet-publish@[0-9a-f]{40}\\.service$" ];
     description = ''
       Extended regexes for unit names whose failure must not fail an activation. When
-      switch-to-configuration exits 4 with the target selected and every currently failed
-      unit matches one of these, the activation counts as successful (logged).
+      switch-to-configuration exits 4 with the target selected, the activation counts as
+      successful (logged) only if every failure its stderr reports names a unit that matches
+      one of these (or belongs to the user activation of a manager that stopped or was
+      replaced during the switch) and every currently failed unit matches one of these
+      (modules/adapters/tolerate-failed-units.nix).
     '';
   };
 
