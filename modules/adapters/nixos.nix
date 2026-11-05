@@ -70,6 +70,7 @@
 { config, lib, pkgs, ... }:
 let
   cfg = config.nixdeploy;
+  tolerateRe = lib.concatStringsSep "|" cfg.nixos.tolerateFailedUnits;
 
   systemProfile = "/nix/var/nix/profiles/system";
 
@@ -164,6 +165,17 @@ let
       exit 0
     fi
 
+    # Exit 4 = "the target is selected, some unit jobs failed". When every failed unit is a
+    # job-instance unit the operator declared as not part of the host's health (CI
+    # publication templates and the like), the switch itself succeeded: log it, count success.
+    if [ "$current" = "$target" ] && [ "$switch_status" -eq 4 ] && [ -n '${tolerateRe}' ]; then
+      failed="$(${pkgs.systemd}/bin/systemctl list-units --failed --plain --no-legend --no-pager | ${pkgs.gawk}/bin/awk '{print $1}')"
+      if [ -n "$failed" ] && ! printf '%s\n' "$failed" | ${pkgs.gnugrep}/bin/grep -qvE '${tolerateRe}'; then
+        echo "nixdeploy: nixos: switch-to-configuration exited 4 but only tolerated job-instance units failed -- counted as success: $(printf '%s' "$failed" | tr '\n' ' ')" >&2
+        exit 0
+      fi
+    fi
+
     if [ "$current" = "$target" ]; then
       echo "nixdeploy: nixos: switch-to-configuration exited $switch_status after selecting $target -- partial activation, refusing success" >&2
       exit "$switch_status"
@@ -210,6 +222,17 @@ let
   '';
 in
 {
+  options.nixdeploy.nixos.tolerateFailedUnits = lib.mkOption {
+    type = lib.types.listOf lib.types.str;
+    default = [ ];
+    example = [ "^fleet-publish@[0-9a-f]{40}\\.service$" ];
+    description = ''
+      Extended regexes for unit names whose failure must not fail an activation. When
+      switch-to-configuration exits 4 with the target selected and every currently failed
+      unit matches one of these, the activation counts as successful (logged).
+    '';
+  };
+
   # Guarded on `cfg.backend` rather than assumed from being imported at all: a plain
   # assignment below means two adapters imported into the same evaluation by mistake fail
   # loudly with Nix's own "conflicting definitions" error instead of one silently winning --
