@@ -162,10 +162,11 @@ let
       exit 1
     fi
 
-    # The switch's stderr is kept as well as passed on (journal), and the user managers are noted
-    # before it: a status 4 is judged by both (user-managers.nix). Without a work directory the
-    # switch runs as before and that judgement is not made.
-    work="$(${mktemp} -d -t nixdeploy-switch.XXXXXX 2>/dev/null)" || work=""
+    # The switch's stderr is kept in a file (and passed to the journal after it), and the user
+    # managers are noted before it: a status 4 is judged by both (user-managers.nix). The work
+    # directory is on /run (tmpfs, root's), not /tmp. Without one the switch runs as before and that
+    # judgement is not made.
+    work="$(${mktemp} -d -p /run nixdeploy-switch.XXXXXX 2>/dev/null)" || work=""
     if [ -n "$work" ]; then
       trap '${rm} -f -- "$work/managers" "$work/switch.log"; ${rmdir} -- "$work" 2>/dev/null' EXIT
       ${userManagers} switch "$target" "$work"
