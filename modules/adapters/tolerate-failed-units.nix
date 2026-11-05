@@ -120,7 +120,8 @@ pkgs.writeShellScript "nixdeploy-nixos-tolerate-failed-units" ''
     say "status 4 that neither the switch log nor the failed units explain: not tolerated"
     exit 1
   fi
-  instances="$(printf '%s\n' $units $failed | $sort -u | $tr '\n' ' ')"
-  say "switch-to-configuration exited 4, and only tolerated job instances (''${instances:-none} ) and user managers that stopped or were replaced during the switch (''${gone:- none} ) failed -- counted as success"
+  instances="$(printf '%s\n' $units $failed | $awk 'NF' | $sort -u | $tr '\n' ' ')"
+  instances="''${instances% }" gone="''${gone# }"
+  say "switch-to-configuration exited 4, and only tolerated job instances (''${instances:-none}) and user managers that stopped or were replaced during the switch (''${gone:-none}) failed -- counted as success"
   exit 0
 ''

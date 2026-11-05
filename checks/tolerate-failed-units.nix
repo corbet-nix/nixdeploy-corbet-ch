@@ -55,6 +55,8 @@ pkgs.runCommand "nixdeploy-tolerate-failed-units" { } ''
   # tolerated job instances (EN1's cases, now with the switch's report as well)
   reset; { head_; tail_; echo "warning: the following units failed: $a"; } > "$log"; failed "$a"
   ok "a failed tolerated instance, reported and failed"
+  ${tolerate} "$re" "$log" "$snap" 2> said
+  grep -q "tolerated job instances ($a) and user managers .* (none)" said || fail "the success line names the instance once and no user: $(cat said)"
   no "an empty regex tolerates nothing" ""
   { head_; tail_; echo "warning: the following units failed: $a, sshd.service"; } > "$log"; failed "$a" sshd.service
   no "one failed unit that is not tolerated"
@@ -80,6 +82,8 @@ pkgs.runCommand "nixdeploy-tolerate-failed-units" { } ''
   # user managers that went away during the switch, on the real ng output
   reset; { head_; block root failed; tail_; } > "$log"
   manager 0 inactive ""; ok "the real ng output, the manager gone"
+  ${tolerate} "$re" "$log" "$snap" 2> said
+  grep -q 'tolerated job instances (none) and user managers .* (root (inactive))' said || fail "the success line names none and the user: $(cat said)"
   manager 0 deactivating aaaa; ok "the manager stopping"
   manager 0 active bbbb; ok "a new manager (another InvocationID)"
   manager 0 active aaaa; no "the same manager still running"
