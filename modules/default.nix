@@ -258,6 +258,7 @@ let
       inherit (cfg.receiver.activation) activate currentPath rollback;
     };
     healthGate = cfg.receiver.healthGate;
+    retryFailedActivation = cfg.receiver.retryFailedActivation;
     nixBinary = cfg.receiver.nixBinary;
   }
   // optionalAttrs (cfg.receiver.hostKey != null) {
@@ -816,6 +817,20 @@ in
           an outage -- or, worse, into a silent rollback loop that reverts healthy work
           forever. The receiver classifies these separately; adapters and gate commands
           must not swallow the distinction by exiting zero on their own errors.
+        '';
+      };
+
+      retryFailedActivation = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          Whether a failed activation is retried once before its target is pinned. After a
+          failed activation the receiver pins the target and rolls back exactly, as without the
+          retry; only then it waits 30 s and activates the SAME target once more. The pin stays
+          through the retry and is lifted only when the retry activates the target, so a crash in
+          between leaves it pinned. A transient failure (a user manager that stopped during the
+          switch, a lost connection) thus no longer condemns a good target for good; a target
+          that fails twice is pinned as before. `false` keeps the single attempt.
         '';
       };
 

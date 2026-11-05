@@ -74,6 +74,10 @@ pub struct ReceiverConfig {
     pub activation: activate::ActivationAdapter,
     #[serde(default)]
     pub health_gate: Vec<String>,
+    /// Whether a failed activation is retried once (`activate_with_retry`) before its target is
+    /// pinned. Absent means yes; `false` keeps the single attempt.
+    #[serde(default = "default_true")]
+    pub retry_failed_activation: bool,
     /// The `nix` binary used for local store queries (`delta::NixStore`) and for
     /// discovering this machine's own substituters (see `substituters_from_nix_config`
     /// below). Defaults to a bare `"nix"` PATH lookup so a hand-written config does not need
@@ -136,6 +140,10 @@ pub struct ReimageConfig {
 pub struct BootRoleReconcileConfig {
     pub command: String,
     pub role: BootRole,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_nix_binary() -> String {
@@ -805,8 +813,8 @@ fn attempt_activation(cfg: &ReceiverConfig, target: &str) -> AttemptResult {
 }
 
 /// Activates `target`. After a failed activation whose actuator ran, the target is pinned and
-/// rolled back exactly as `reject_and_rollback` does; only when that rollback is exact and the pin
-/// is written, the receiver pauses (`ACTIVATION_RETRY_PAUSE`) and activates the SAME target once
+/// rolled back exactly as `reject_and_rollback` does; only when that rollback is exact, the pin
+/// is written and `retryFailedActivation` is on (the default), the receiver pauses (`ACTIVATION_RETRY_PAUSE`) and activates the SAME target once
 /// more. The pin stays in place through the retry, so a crash anywhere in between leaves the
 /// target pinned; it is lifted only when the retry activates the target. A retry that fails too
 /// ends as a first failure did before this retry existed: rejected, pinned, rolled back. `Ok` is
@@ -829,7 +837,7 @@ fn activate_with_retry(
         &rollback,
         Ok(Some(rb)) if rb.raw.succeeded() && rb.observed_path == previous
     );
-    if pin_result.is_err() || !exact {
+    if !cfg.retry_failed_activation || pin_result.is_err() || !exact {
         return Err(rejection_outcome(
             cfg,
             target,

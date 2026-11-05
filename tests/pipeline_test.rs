@@ -895,6 +895,31 @@ fn a_transient_switch_failure_is_retried_once_and_converges_unpinned() {
 }
 
 #[test]
+fn with_retry_failed_activation_off_a_failed_switch_is_pinned_after_one_attempt() {
+    let fixture = Fixture::new("retry-off", None);
+    let (config, receiver_state, attempts, _pin_seen, rollbacks, _health_attempts) =
+        fixture.flaky_activation_config(1);
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    document["retryFailedActivation"] = serde_json::json!(false);
+    fs::write(&config, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+    let env = fixture.env(None);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::Activate);
+            assert!(!detail.contains("retried"), "detail was: {detail}");
+        }
+        other => panic!("without the retry a failed switch is rejected, got {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(&attempts).unwrap(), "x");
+    assert_eq!(fs::read_to_string(&rollbacks).unwrap(), "r");
+    assert!(receiver_state.join("rejected-target-nixos.json").exists());
+    assert!(env.pauses.borrow().is_empty());
+}
+
+#[test]
 fn a_real_unit_failure_fails_the_retry_too_and_is_pinned() {
     let fixture = Fixture::new("real-unit-failure", None);
     let (config, receiver_state, attempts, pin_seen, rollbacks, health_attempts) =

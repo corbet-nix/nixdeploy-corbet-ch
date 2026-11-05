@@ -465,7 +465,7 @@ in
   # carries neither key at all. The positive half (that setting them reaches the file) is
   # proved further down, next to the config-file checks above it.
   (check "emission/config-file/carries-exactly-the-keys-this-module-renders"
-    (builtins.attrNames nixosConfig == [ "activation" "healthGate" "manifest" "maxInplaceDeltaBytes" "nixBinary" "plane" "stateDirectory" ]
+    (builtins.attrNames nixosConfig == [ "activation" "healthGate" "manifest" "maxInplaceDeltaBytes" "nixBinary" "plane" "retryFailedActivation" "stateDirectory" ]
       && builtins.attrNames nixosConfig.activation == [ "activate" "currentPath" "rollback" ]
       && builtins.attrNames nixosConfig.manifest == [ "publicKey" "url" ]
       && nixosConfig.plane == { name = "nixos"; backend = "nixos"; })
@@ -476,6 +476,7 @@ in
       && nixosConfig.manifest.publicKey == manifestKey
       && nixosConfig.maxInplaceDeltaBytes == ceilingBytes
       && nixosConfig.healthGate == healthGate
+      && nixosConfig.retryFailedActivation == true
       && nixosConfig.stateDirectory == "/var/lib/nixdeploy")
     "expected manifest, ceiling, health gate, and service-owned state directory to appear in the config exactly as configured")
 
@@ -570,7 +571,7 @@ in
       && json.metrics.textfile == metricsTextfile
       && json.metrics.pushUrl == metricsPushUrl
       && builtins.attrNames json ==
-        [ "activation" "bootRoleReconcile" "healthGate" "manifest" "maxInplaceDeltaBytes" "metrics" "nixBinary" "plane" "reimage" "stateDirectory" ]
+        [ "activation" "bootRoleReconcile" "healthGate" "manifest" "maxInplaceDeltaBytes" "metrics" "nixBinary" "plane" "reimage" "retryFailedActivation" "stateDirectory" ]
       && builtins.attrNames json.metrics == [ "pushUrl" "textfile" ]
     )
     "expected receiver actuators and metrics sinks to reach the rendered config verbatim")
@@ -609,7 +610,7 @@ in
     (!(nixosConfig ? reimage)
       && !(nixosConfig ? bootRoleReconcile)
       && !(nixosConfig ? metrics)
-      && builtins.attrNames nixosConfig == [ "activation" "healthGate" "manifest" "maxInplaceDeltaBytes" "nixBinary" "plane" "stateDirectory" ])
+      && builtins.attrNames nixosConfig == [ "activation" "healthGate" "manifest" "maxInplaceDeltaBytes" "nixBinary" "plane" "retryFailedActivation" "stateDirectory" ])
     "expected an unconfigured receiver's rendered config to omit both actuator keys and metrics")
 
   (check "emission/config-file/a-single-metrics-sink-does-not-render-the-other-as-null"
