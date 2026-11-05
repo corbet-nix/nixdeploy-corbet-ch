@@ -67,6 +67,8 @@ in
 
   tolerate-failed-units = import ./tolerate-failed-units.nix { inherit pkgs; };
 
+  user-managers = import ./user-managers.nix { inherit pkgs; };
+
   home-manager-foreign-nix-path = import ./home-manager-foreign-nix-path.nix {
     inherit pkgs lib nixdeployModule backendAdapters;
   };

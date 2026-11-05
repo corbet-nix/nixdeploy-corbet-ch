@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -115,6 +116,9 @@ struct TestEnv {
     /// delta stage was reached (or was not).
     delta_calls: RefCell<usize>,
     store_error: Option<String>,
+    /// Every pause the receiver asked for (the retry of a failed activation), recorded instead
+    /// of slept through.
+    pauses: RefCell<Vec<Duration>>,
 }
 
 impl Env for TestEnv {
@@ -148,6 +152,10 @@ impl Env for TestEnv {
 
     fn now_unix(&self) -> u64 {
         1_785_758_400
+    }
+
+    fn pause(&self, duration: Duration) {
+        self.pauses.borrow_mut().push(duration);
     }
 }
 
@@ -459,6 +467,71 @@ impl Fixture {
         (config, receiver_state, attempts, health_attempts)
     }
 
+    /// A switch that selects the target and exits 4 on its first `fail_times` runs, then completes
+    /// (exit 0): a transient failure (`fail_times` 1) or a real one (`fail_times` beyond the one
+    /// retry). Every activation records whether the target's pin existed while it ran, every
+    /// rollback that it ran. Returns (config, receiver state, attempts, pin seen, rollbacks, health).
+    fn flaky_activation_config(
+        &self,
+        fail_times: usize,
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+        let receiver_state = self.dir.join(format!("flaky-state-{fail_times}"));
+        fs::create_dir_all(&receiver_state).expect("create receiver state directory");
+        let attempts = self.dir.join(format!("flaky-attempts-{fail_times}"));
+        let pin_seen = self.dir.join(format!("flaky-pin-seen-{fail_times}"));
+        let rollbacks = self.dir.join(format!("flaky-rollbacks-{fail_times}"));
+        let health_attempts = self.dir.join(format!("flaky-health-{fail_times}"));
+        let pin = receiver_state.join("rejected-target-nixos.json");
+        let activate = sh(&format!(
+            "printf x >> {attempts}; if [ -e {pin} ]; then printf p >> {seen}; else printf - >> {seen}; fi; \
+             printf %s $0 > {state}; [ $(wc -c < {attempts}) -gt {fail_times} ] || exit 4",
+            attempts = attempts.display(),
+            pin = pin.display(),
+            seen = pin_seen.display(),
+            state = self.state.display(),
+            fail_times = fail_times,
+        ));
+        let current = sh(&format!("cat {}", self.state.display()));
+        let rollback = sh(&format!(
+            "printf r >> {rollbacks}; printf %s {old} > {state}",
+            rollbacks = rollbacks.display(),
+            old = OLD_PATH,
+            state = self.state.display(),
+        ));
+        let json = format!(
+            r#"{{
+                "manifest": {{ "url": "{url}", "publicKey": "{key}" }},
+                "plane": {{ "name": "nixos", "backend": "nixos" }},
+                "stateDirectory": "{state_directory}",
+                "maxInplaceDeltaBytes": 10000,
+                "activation": {{
+                    "activate": "{activate}",
+                    "currentPath": "{current}",
+                    "rollback": "{rollback}"
+                }},
+                "healthGate": ["{health_gate}"],
+                "metrics": {{}}
+            }}"#,
+            url = MANIFEST_URL,
+            key = self.public_key,
+            state_directory = receiver_state.display(),
+            activate = activate,
+            current = current,
+            rollback = rollback,
+            health_gate = sh(&format!("printf x >> {}", health_attempts.display())),
+        );
+        let config = self.dir.join(format!("flaky-config-{fail_times}.json"));
+        fs::write(&config, json).expect("write flaky activation config");
+        (
+            config,
+            receiver_state,
+            attempts,
+            pin_seen,
+            rollbacks,
+            health_attempts,
+        )
+    }
+
     /// Models Home Manager's dangerous ordering: the target profile is registered and
     /// activation mutates state, but the final current marker never advances. The rollback
     /// command records the exact previous path it receives from the engine.
@@ -592,6 +665,7 @@ impl Fixture {
             sizes,
             delta_calls: RefCell::new(0),
             store_error: None,
+            pauses: RefCell::new(Vec::new()),
         }
     }
 
@@ -725,6 +799,10 @@ fn a_target_selected_before_switch_exit_4_is_rolled_back_not_converged() {
                 detail.contains("rolled back exactly"),
                 "detail was: {detail}"
             );
+            assert!(
+                detail.contains("retried once after 30 s"),
+                "a failed switch is retried once before the target is pinned: {detail}"
+            );
         }
         other => panic!("partial switch must fail, got {other:?}"),
     }
@@ -733,7 +811,16 @@ fn a_target_selected_before_switch_exit_4_is_rolled_back_not_converged() {
         OLD_PATH,
         "a partial switch must restore the exact pre-activation closure"
     );
-    assert_eq!(fs::read_to_string(&attempts).unwrap(), "x");
+    assert_eq!(
+        fs::read_to_string(&attempts).unwrap(),
+        "xx",
+        "the first activation and exactly one retry"
+    );
+    assert_eq!(
+        *env.pauses.borrow(),
+        vec![nixdeploy::receive::ACTIVATION_RETRY_PAUSE],
+        "one pause, before the retry"
+    );
     assert!(
         !health_attempts.exists(),
         "health checks cannot turn an incomplete activation into convergence"
@@ -754,16 +841,115 @@ fn a_target_selected_before_switch_exit_4_is_rolled_back_not_converged() {
     ));
     assert_eq!(
         fs::read_to_string(&attempts).unwrap(),
-        "x",
+        "xx",
         "the same partial target must not be activated again"
+    );
+}
+
+#[test]
+fn a_transient_switch_failure_is_retried_once_and_converges_unpinned() {
+    let fixture = Fixture::new("transient-switch", None);
+    let (config, receiver_state, attempts, pin_seen, rollbacks, health_attempts) =
+        fixture.flaky_activation_config(1);
+    let env = fixture.env(None);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    match &outcome {
+        Outcome::Converged { from, to } => {
+            assert_eq!(from, OLD_PATH);
+            assert_eq!(to, NEW_PATH);
+        }
+        other => panic!("a switch that fails once and then completes must converge, got {other:?}"),
+    }
+    assert_eq!(fixture.current_path(), NEW_PATH);
+    assert_eq!(fs::read_to_string(&attempts).unwrap(), "xx");
+    assert_eq!(
+        fs::read_to_string(&rollbacks).unwrap(),
+        "r",
+        "the failed first activation is rolled back exactly before the retry"
+    );
+    assert_eq!(
+        fs::read_to_string(&pin_seen).unwrap(),
+        "-p",
+        "no pin before the first activation; the target stays pinned while the retry runs"
+    );
+    assert!(
+        !receiver_state.join("rejected-target-nixos.json").exists(),
+        "a retry that converged lifts the pin"
+    );
+    assert_eq!(
+        fs::read_to_string(&health_attempts).unwrap(),
+        "x",
+        "the health gate judges the retried activation once"
+    );
+    assert_eq!(
+        *env.pauses.borrow(),
+        vec![nixdeploy::receive::ACTIVATION_RETRY_PAUSE]
+    );
+
+    let again = nixdeploy::receive::run_with(&config, &env);
+    assert!(
+        matches!(again, Outcome::AlreadyCurrent { .. }),
+        "the next tick finds the target current and unpinned: {again:?}"
+    );
+}
+
+#[test]
+fn a_real_unit_failure_fails_the_retry_too_and_is_pinned() {
+    let fixture = Fixture::new("real-unit-failure", None);
+    let (config, receiver_state, attempts, pin_seen, rollbacks, health_attempts) =
+        fixture.flaky_activation_config(usize::MAX);
+    let env = fixture.env(None);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    match &outcome {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(*stage, Stage::Activate);
+            assert!(
+                detail.contains("retried once after 30 s"),
+                "detail was: {detail}"
+            );
+            assert!(
+                detail.contains("will not be activated again"),
+                "detail was: {detail}"
+            );
+        }
+        other => panic!("a switch that fails twice must be rejected, got {other:?}"),
+    }
+    assert_eq!(fixture.current_path(), OLD_PATH);
+    assert_eq!(
+        fs::read_to_string(&attempts).unwrap(),
+        "xx",
+        "one retry, not more"
+    );
+    assert_eq!(
+        fs::read_to_string(&rollbacks).unwrap(),
+        "rr",
+        "both attempts rolled back"
+    );
+    assert_eq!(fs::read_to_string(&pin_seen).unwrap(), "-p");
+    assert!(receiver_state.join("rejected-target-nixos.json").exists());
+    assert!(!health_attempts.exists());
+
+    let again = nixdeploy::receive::run_with(&config, &env);
+    assert!(matches!(
+        again,
+        Outcome::Failed {
+            stage: Stage::RejectedTarget,
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(&attempts).unwrap(),
+        "xx",
+        "the pinned target is not activated a third time"
     );
 }
 
 #[test]
 fn rollback_nonzero_is_not_called_complete_even_if_the_old_path_reappears() {
     let fixture = Fixture::new("partial-rollback-failed", None);
-    let (config, receiver_state, _attempts, _health_attempts) =
-        fixture.partial_activation_config(5);
+    let (config, receiver_state, attempts, _health_attempts) = fixture.partial_activation_config(5);
     let env = fixture.env(None);
 
     let outcome = nixdeploy::receive::run_with(&config, &env);
@@ -790,6 +976,12 @@ fn rollback_nonzero_is_not_called_complete_even_if_the_old_path_reappears() {
         receiver_state.join("rejected-target-nixos.json").exists(),
         "rollback failure must not leave the partial target eligible for a green next tick"
     );
+    assert_eq!(
+        fs::read_to_string(&attempts).unwrap(),
+        "x",
+        "no retry on top of a rollback that was not exact"
+    );
+    assert!(env.pauses.borrow().is_empty());
 }
 
 #[test]
@@ -1046,6 +1238,10 @@ fn a_health_rejected_immutable_target_is_rolled_back_once_and_never_activated_ag
         "the failed target must be rolled back"
     );
     assert_eq!(fs::read_to_string(&attempts).unwrap(), "x");
+    assert!(
+        env.pauses.borrow().is_empty(),
+        "a completed activation that fails its health gate is not retried"
+    );
 
     let pin = receiver_state.join("rejected-target-nixos.json");
     let pin_json = fs::read_to_string(&pin).expect("health rejection must be persisted");

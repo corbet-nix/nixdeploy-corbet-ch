@@ -22,7 +22,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -212,6 +212,9 @@ pub trait Env {
     fn compatibility_facts(&self, cfg: &ReceiverConfig) -> Result<CompatibilityFacts, String>;
     /// UNIX seconds, for the metrics timestamp. Injected so a test can pin it.
     fn now_unix(&self) -> u64;
+    /// Waits before the one retry of a failed activation (`activate_with_retry`). Injected so a
+    /// test runs the retry without sitting through the real pause.
+    fn pause(&self, duration: Duration);
 }
 
 pub struct DeltaSources {
@@ -299,6 +302,10 @@ impl Env for RealEnv {
             // obviously-wrong timestamp that a staleness alert fires on immediately, which
             // is the correct outcome for a machine that cannot say when anything happened.
             .unwrap_or(0)
+    }
+
+    fn pause(&self, duration: Duration) {
+        std::thread::sleep(duration);
     }
 }
 
@@ -650,9 +657,33 @@ fn reject_and_rollback(
     // Pin before rollback. If rollback itself fails and leaves the target active, the next
     // timer tick must still stop before `AlreadyCurrent` can launder it into success.
     let pin_result = persist_rejected_target(cfg, target, env.now_unix());
+    let rollback = activate::rollback(&cfg.activation, previous);
+    rejection_outcome(
+        cfg,
+        target,
+        previous,
+        failure_stage,
+        failure_detail,
+        pin_result,
+        rollback,
+    )
+}
+
+/// The outcome of a rejection whose pin was attempted and whose rollback ran (or could not):
+/// shared by `reject_and_rollback` and the first failure of `activate_with_retry`, which pins and
+/// rolls back the same way before it decides whether a retry may follow.
+fn rejection_outcome(
+    cfg: &ReceiverConfig,
+    target: &str,
+    previous: &str,
+    failure_stage: Stage,
+    failure_detail: String,
+    pin_result: Result<(), String>,
+    rollback: Result<Option<activate::RollbackAttempt>, activate::AdapterError>,
+) -> Outcome {
     let pin_path = rejected_target_path(cfg);
 
-    match activate::rollback(&cfg.activation, previous) {
+    match rollback {
         Ok(Some(rb)) if rb.raw.succeeded() && rb.observed_path == previous => match pin_result {
             Ok(()) => Outcome::Failed {
                 stage: failure_stage,
@@ -716,6 +747,146 @@ fn reject_and_rollback(
                 ),
             }
         }
+    }
+}
+
+/// The pause before the one retry of a failed activation. A switch can fail for a reason that is
+/// gone a moment later: on 2026-11-05 a root ssh session on a Vultr node ended during a switch,
+/// logind stopped user@0 (it waits `UserStopDelaySec`, 10 s by default, after the last session)
+/// while switch-to-configuration was reloading that user's units, and the switch exited 4; srv
+/// lost a good target to another transient failure the same morning. Both targets were pinned for
+/// good on that one failure. 30 s outlasts such a stop, and the rollback runs before it as well.
+pub const ACTIVATION_RETRY_PAUSE: Duration = Duration::from_secs(30);
+
+/// One run of the activation command, classified for `activate_with_retry`.
+enum AttemptResult {
+    /// The command exited zero AND currentPath is the target.
+    Succeeded,
+    /// The command could not even start: nothing on the machine changed, so there is nothing to
+    /// roll back and nothing a retry would learn. The run ends with this outcome.
+    NotStarted(Outcome),
+    /// The command ran and the activation is not complete; the string says how.
+    Failed(String),
+}
+
+fn attempt_activation(cfg: &ReceiverConfig, target: &str) -> AttemptResult {
+    match activate::activate(&cfg.activation, target) {
+        Ok(attempt) if attempt.succeeded() => AttemptResult::Succeeded,
+        Ok(attempt) => {
+            let detail = format!(
+                "activate command {}, currentPath afterward is {:?}, want {:?}; activation \
+                 requires both a zero exit and the exact target path",
+                attempt.raw, attempt.observed_path, target
+            );
+            // Once the actuator process ran, unchanged currentPath does NOT prove unchanged
+            // machine state: adapters register profiles before switching, and some backends
+            // write files before their current marker advances. Only a command that could not
+            // start is side-effect-free enough to skip rollback.
+            if attempt.raw.ran() {
+                AttemptResult::Failed(detail)
+            } else {
+                AttemptResult::NotStarted(Outcome::Failed {
+                    stage: Stage::Activate,
+                    detail,
+                })
+            }
+        }
+        Err(activate::ActivationError::Observe { raw, error }) if raw.ran() => {
+            AttemptResult::Failed(format!(
+                "activate command {}, then currentPath observation failed: {}",
+                raw, error
+            ))
+        }
+        Err(e) => AttemptResult::NotStarted(Outcome::Failed {
+            stage: Stage::Activate,
+            detail: format!("running activate: {}", e),
+        }),
+    }
+}
+
+/// Activates `target`. After a failed activation whose actuator ran, the target is pinned and
+/// rolled back exactly as `reject_and_rollback` does; only when that rollback is exact and the pin
+/// is written, the receiver pauses (`ACTIVATION_RETRY_PAUSE`) and activates the SAME target once
+/// more. The pin stays in place through the retry, so a crash anywhere in between leaves the
+/// target pinned; it is lifted only when the retry activates the target. A retry that fails too
+/// ends as a first failure did before this retry existed: rejected, pinned, rolled back. `Ok` is
+/// a completed activation (the health gate still follows); `Err` is the run's final outcome.
+fn activate_with_retry(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    target: &str,
+    previous: &str,
+) -> Result<(), Outcome> {
+    let first_failure = match attempt_activation(cfg, target) {
+        AttemptResult::Succeeded => return Ok(()),
+        AttemptResult::NotStarted(outcome) => return Err(outcome),
+        AttemptResult::Failed(detail) => detail,
+    };
+
+    let pin_result = persist_rejected_target(cfg, target, env.now_unix());
+    let rollback = activate::rollback(&cfg.activation, previous);
+    let exact = matches!(
+        &rollback,
+        Ok(Some(rb)) if rb.raw.succeeded() && rb.observed_path == previous
+    );
+    if pin_result.is_err() || !exact {
+        return Err(rejection_outcome(
+            cfg,
+            target,
+            previous,
+            Stage::Activate,
+            first_failure,
+            pin_result,
+            rollback,
+        ));
+    }
+
+    let pause = ACTIVATION_RETRY_PAUSE.as_secs();
+    eprintln!(
+        "nixdeploy: receive: activating {:?} failed ({}); rolled back exactly to {:?}; the \
+         target stays pinned while the same target is retried once in {} s",
+        target, first_failure, previous, pause
+    );
+    env.pause(ACTIVATION_RETRY_PAUSE);
+
+    match attempt_activation(cfg, target) {
+        AttemptResult::Succeeded => {
+            if let Err(detail) = clear_rejected_target(cfg) {
+                return Err(Outcome::Failed {
+                    stage: Stage::State,
+                    detail: format!(
+                        "the retry activated {:?} after a failed first activation ({}), but \
+                         its pin could not be lifted: {}",
+                        target, first_failure, detail
+                    ),
+                });
+            }
+            eprintln!(
+                "nixdeploy: receive: the retry activated {:?}; its pin is lifted",
+                target
+            );
+            Ok(())
+        }
+        AttemptResult::NotStarted(Outcome::Failed { stage, detail }) => Err(Outcome::Failed {
+            stage,
+            detail: format!(
+                "{}; the first activation had failed ({}) and was rolled back exactly to {:?}; \
+                 the target stays pinned",
+                detail, first_failure, previous
+            ),
+        }),
+        AttemptResult::NotStarted(outcome) => Err(outcome),
+        AttemptResult::Failed(second) => Err(reject_and_rollback(
+            cfg,
+            env,
+            target,
+            previous,
+            Stage::Activate,
+            format!(
+                "{}; rolled back exactly and retried once after {} s: {}",
+                first_failure, pause, second
+            ),
+        )),
     }
 }
 
@@ -931,54 +1102,8 @@ fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Out
         return route_over_ceiling(cfg, env, measured, &target, computed.bytes, ceiling);
     }
 
-    let attempt = match activate::activate(&cfg.activation, &target.store_path) {
-        Ok(a) => a,
-        Err(activate::ActivationError::Observe { raw, error }) if raw.ran() => {
-            return reject_and_rollback(
-                cfg,
-                env,
-                &target.store_path,
-                &current,
-                Stage::Activate,
-                format!(
-                    "activate command {}, then currentPath observation failed: {}",
-                    raw, error
-                ),
-            )
-        }
-        Err(e) => {
-            return Outcome::Failed {
-                stage: Stage::Activate,
-                detail: format!("running activate: {}", e),
-            }
-        }
-    };
-
-    if !attempt.succeeded() {
-        let detail = format!(
-            "activate command {}, currentPath afterward is {:?}, want {:?}; activation \
-             requires both a zero exit and the exact target path",
-            attempt.raw, attempt.observed_path, target.store_path
-        );
-
-        // Once the actuator process ran, unchanged currentPath does NOT prove unchanged
-        // machine state: adapters register profiles before switching, and some backends write
-        // files before their current marker advances. Only a command that could not start is
-        // side-effect-free enough to skip rollback.
-        if attempt.raw.ran() {
-            return reject_and_rollback(
-                cfg,
-                env,
-                &target.store_path,
-                &current,
-                Stage::Activate,
-                detail,
-            );
-        }
-        return Outcome::Failed {
-            stage: Stage::Activate,
-            detail,
-        };
+    if let Err(outcome) = activate_with_retry(cfg, env, &target.store_path, &current) {
+        return outcome;
     }
 
     match activate::run_health_gate(&cfg.health_gate) {

@@ -71,6 +71,7 @@
 let
   cfg = config.nixdeploy;
   tolerateScript = import ./tolerate-failed-units.nix { inherit pkgs; };
+  userManagers = import ./user-managers.nix { inherit pkgs; };
   tolerateRe = lib.concatStringsSep "|" cfg.nixos.tolerateFailedUnits;
 
   systemProfile = "/nix/var/nix/profiles/system";
@@ -111,6 +112,9 @@ let
   # adapter is handed) rather than baked in at eval time.
   nixEnv = "${pkgs.nix}/bin/nix-env";
   readlink = "${pkgs.coreutils}/bin/readlink";
+  mktemp = "${pkgs.coreutils}/bin/mktemp";
+  rm = "${pkgs.coreutils}/bin/rm";
+  rmdir = "${pkgs.coreutils}/bin/rmdir";
 
   # The one place "what is this machine running right now" is defined, reused verbatim by
   # the standalone `currentPath` command AND by `applyAndVerify`'s own disambiguation --
@@ -158,8 +162,19 @@ let
       exit 1
     fi
 
-    "$target/bin/switch-to-configuration" switch
-    switch_status=$?
+    # The switch's stderr is kept as well as passed on (journal), and the user managers are noted
+    # before it: a status 4 is judged by both (user-managers.nix). Without a work directory the
+    # switch runs as before and that judgement is not made.
+    work="$(${mktemp} -d -t nixdeploy-switch.XXXXXX 2>/dev/null)" || work=""
+    if [ -n "$work" ]; then
+      trap '${rm} -f -- "$work/managers" "$work/switch.log"; ${rmdir} -- "$work" 2>/dev/null' EXIT
+      ${userManagers} switch "$target" "$work"
+      switch_status=$?
+    else
+      echo "nixdeploy: nixos: no work directory: the switch output is not kept, a stopped user manager cannot be told from a failure" >&2
+      "$target/bin/switch-to-configuration" switch
+      switch_status=$?
+    fi
 
     current="$(${readCurrentSystem})"
     if [ "$switch_status" -eq 0 ] && [ "$current" = "$target" ]; then
@@ -170,6 +185,13 @@ let
     # job-instance unit the operator declared as not part of the host's health (CI
     # publication templates and the like), the switch itself succeeded: log it, count success.
     if [ "$current" = "$target" ] && [ "$switch_status" -eq 4 ] && ${tolerateScript} '${tolerateRe}'; then
+      exit 0
+    fi
+
+    # Exit 4 because a user activation could not reach a user manager that stopped (or was replaced)
+    # during the switch: nothing is left to reload there, the system part is complete (logged).
+    if [ "$current" = "$target" ] && [ "$switch_status" -eq 4 ] && [ -n "$work" ] \
+      && ${userManagers} judge "$work/switch.log" "$work/managers" '${tolerateRe}'; then
       exit 0
     fi
 

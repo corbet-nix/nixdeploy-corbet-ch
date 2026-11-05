@@ -1382,6 +1382,7 @@ impl Env for ReceiverEnv {
     fn now_unix(&self) -> u64 {
         1_700_000_000
     }
+    fn pause(&self, _duration: std::time::Duration) {}
 }
 
 /// One-shot HTTP server standing in for the intake: answers the first request and returns its
