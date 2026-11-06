@@ -244,6 +244,9 @@ pub struct Target {
     /// the transitional v3 reader. Carried so a converged machine can record which source
     /// commit it runs without that commit having to be baked into the closure itself.
     pub source_revision: Option<String>,
+    /// Unit globs the signed release releases from the receiver's hold lists for this artifact
+    /// (`release::ReleasePlaneEntry::allow_units`); always empty for a v3 manifest.
+    pub allow_units: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -413,6 +416,7 @@ pub(crate) fn verify_and_select(
         store_path: entry.target.clone(),
         boot: entry.boot.clone(),
         artifact: None,
+        allow_units: Vec::new(),
         source_revision: Some(doc.revision.clone()),
     })
 }
@@ -462,6 +466,7 @@ fn verify_release_and_select(
         boot,
         source_revision: Some(entry.artifact.provenance.source.revision.clone()),
         artifact: Some(entry.artifact.clone()),
+        allow_units: entry.allow_units.clone(),
     })
 }
 

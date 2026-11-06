@@ -31,6 +31,11 @@ pub struct PromoteArgs {
     pub published_at: Option<String>,
     pub request_id: String,
     pub result_file: PathBuf,
+    /// `--allow-units HOST/PLANE=GLOB[,GLOB...]` (repeatable): unit globs the signed release lets
+    /// that plane's receiver activate although its hold lists would hold them (`hold.rs`). They
+    /// are written into the candidate's plane entry BEFORE signing, so they belong to exactly
+    /// the artifact this promotion names and to nothing built later.
+    pub allow_units: Vec<(String, String, Vec<String>)>,
     /// Staged rollout. `None` is exactly the all-or-nothing promotion this command has
     /// always been; nothing below changes for a caller that never sets it.
     pub rings: Option<RingArgs>,
@@ -131,8 +136,9 @@ impl From<PromotionError> for PromoteError {
 pub fn promote(args: &PromoteArgs, now_unix: u64) -> Result<PromotionResult, PromoteError> {
     let targets_text = fs::read_to_string(&args.targets_file)
         .map_err(|e| PromoteError::Read(args.targets_file.clone(), e.to_string()))?;
-    let candidates: BTreeMap<String, ReleaseHostEntry> = serde_json::from_str(&targets_text)
+    let mut candidates: BTreeMap<String, ReleaseHostEntry> = serde_json::from_str(&targets_text)
         .map_err(|e| PromoteError::Parse(args.targets_file.clone(), e.to_string()))?;
+    apply_allow_units(&mut candidates, &args.allow_units)?;
 
     let key_text = fs::read_to_string(&args.signing_key_file)
         .map_err(|e| PromoteError::Read(args.signing_key_file.clone(), e.to_string()))?;
@@ -265,6 +271,38 @@ pub fn parse_recover_args(args: &[String]) -> Result<RecoverArgs, PromoteError> 
     })
 }
 
+/// Writes the operator's `--allow-units` into the candidate's plane entries. A plane that is not
+/// in the candidate, or a pattern outside the unit-glob alphabet, is a usage error: a release
+/// that silently lacked the exemption would leave the machine held with no explanation.
+fn apply_allow_units(
+    candidates: &mut BTreeMap<String, ReleaseHostEntry>,
+    allow: &[(String, String, Vec<String>)],
+) -> Result<(), PromoteError> {
+    for (host, plane, globs) in allow {
+        for glob in globs {
+            if !crate::release::valid_unit_glob(glob) {
+                return Err(PromoteError::Usage(format!(
+                    "--allow-units {}/{}: {:?} is not a unit glob",
+                    host, plane, glob
+                )));
+            }
+        }
+        let entry = candidates
+            .get_mut(host)
+            .and_then(|h| h.planes.get_mut(plane))
+            .ok_or_else(|| {
+                PromoteError::Usage(format!(
+                    "--allow-units {}/{}: the candidate set has no such host plane",
+                    host, plane
+                ))
+            })?;
+        entry.allow_units = globs.clone();
+        entry.allow_units.sort();
+        entry.allow_units.dedup();
+    }
+    Ok(())
+}
+
 pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
     let mut targets_file = None;
     let mut origin = None;
@@ -278,6 +316,7 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
     let mut rings_file = None;
     let mut ring_deadline = None;
     let mut reports_dir = None;
+    let mut allow_units: Vec<(String, String, Vec<String>)> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -286,6 +325,22 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
             None => (args[i].as_str(), None),
         };
         match flag {
+            "--allow-units" => {
+                let value = value_of(args, &mut i, flag, inline)?;
+                let usage = || {
+                    PromoteError::Usage(format!(
+                        "--allow-units {:?} is not HOST/PLANE=GLOB[,GLOB...]",
+                        value
+                    ))
+                };
+                let (target, globs) = value.split_once('=').ok_or_else(usage)?;
+                let (host, plane) = target.split_once('/').ok_or_else(usage)?;
+                let globs: Vec<String> = globs.split(',').map(|g| g.trim().to_string()).collect();
+                if host.is_empty() || plane.is_empty() || globs.iter().any(|g| g.is_empty()) {
+                    return Err(usage());
+                }
+                allow_units.push((host.to_string(), plane.to_string(), globs));
+            }
             "--rings" => rings_file = Some(PathBuf::from(value_of(args, &mut i, flag, inline)?)),
             "--ring-deadline" => {
                 let value = value_of(args, &mut i, flag, inline)?;
@@ -385,6 +440,7 @@ pub fn parse_args(args: &[String]) -> Result<PromoteArgs, PromoteError> {
         request_id,
         result_file: result_file
             .ok_or_else(|| PromoteError::Usage("--result is required".to_string()))?,
+        allow_units,
         rings,
     })
 }

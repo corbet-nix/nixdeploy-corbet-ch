@@ -89,6 +89,7 @@ fn entry(n: u8) -> ReleaseHostEntry {
                 identity: None,
                 artifact: artifact(n),
                 boot: Some(ReleaseBootSpec::None),
+                allow_units: Vec::new(),
             },
         )]
         .into_iter()
@@ -178,6 +179,7 @@ impl Fleet {
             published_at: Some(WHEN.to_string()),
             request_id: id.to_string(),
             result_file: self.result_path(id),
+            allow_units: Vec::new(),
             rings,
         }
     }

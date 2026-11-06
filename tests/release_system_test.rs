@@ -83,6 +83,7 @@ fn host(path: &str, byte: u8, revision_digit: char) -> ReleaseHostEntry {
                 identity: None,
                 artifact: artifact(path, byte, revision_digit),
                 boot: Some(ReleaseBootSpec::None),
+                allow_units: Vec::new(),
             },
         )]
         .into_iter()
@@ -112,6 +113,7 @@ fn system_manager_plane_may_attest_unmanaged_boot() {
                         identity: None,
                         artifact: artifact(PATH_A, 1, 'a'),
                         boot: Some(ReleaseBootSpec::None),
+                        allow_units: Vec::new(),
                     },
                 )]
                 .into_iter()
@@ -856,6 +858,7 @@ fn trusted_promote_boundary_writes_a_terminal_result_and_signed_channel() {
             published_at: Some(WHEN_1.to_string()),
             request_id: "request-17".to_string(),
             result_file: result_file.clone(),
+            allow_units: Vec::new(),
             rings: None,
         },
         0,
@@ -939,5 +942,214 @@ fn receiver_reads_v4_as_one_file_and_selects_the_exact_artifact() {
         fetcher.urls.into_inner(),
         vec!["https://releases.example/channels/stable.json"],
         "v4 must never fetch a detached .sig sibling"
+    );
+}
+
+#[test]
+fn allow_units_are_part_of_the_signed_identity_and_absent_sets_keep_their_bytes() {
+    // A set without exemptions is byte-identical to what it was before the field existed.
+    let plain = DeploymentSet::new(two_hosts());
+    assert!(
+        !String::from_utf8(plain.canonical_bytes())
+            .unwrap()
+            .contains("allowUnits"),
+        "an empty allowUnits must not be serialized"
+    );
+
+    let mut hosts = two_hosts();
+    hosts
+        .get_mut("host-a")
+        .unwrap()
+        .planes
+        .get_mut("nixos")
+        .unwrap()
+        .allow_units = vec!["system.slice".to_string()];
+    let allowed = DeploymentSet::new(hosts);
+    assert_ne!(
+        plain.id(),
+        allowed.id(),
+        "the exemption changes the signed identity"
+    );
+    assert!(String::from_utf8(allowed.canonical_bytes())
+        .unwrap()
+        .contains("\"allowUnits\":[\"system.slice\"]"));
+    assert!(allowed.validate().is_empty(), "{:?}", allowed.validate());
+
+    // Round trip through serde keeps it.
+    let back: DeploymentSet = serde_json::from_slice(&allowed.canonical_bytes()).unwrap();
+    assert_eq!(back, allowed);
+}
+
+#[test]
+fn a_malformed_allow_unit_glob_is_refused_before_signing() {
+    for bad in ["", "has space", "a;b", "k3s.service\n", "(x|y)"] {
+        let mut hosts = two_hosts();
+        hosts
+            .get_mut("host-a")
+            .unwrap()
+            .planes
+            .get_mut("nixos")
+            .unwrap()
+            .allow_units = vec![bad.to_string()];
+        let problems = DeploymentSet::new(hosts).validate();
+        assert!(
+            problems.iter().any(|p| p.contains("allowUnits")),
+            "{:?} must be refused, got {:?}",
+            bad,
+            problems
+        );
+    }
+}
+
+#[test]
+fn promote_writes_allow_units_into_the_named_plane_only_and_refuses_unknown_ones() {
+    use nixdeploy::promote::parse_args;
+    let dir = tmpdir("allow-units");
+    let (_public, key) = keys();
+    let key_file = dir.join("key");
+    fs::write(
+        &key_file,
+        format!("release-1:{}\n", BASE64.encode(key.to_bytes())),
+    )
+    .unwrap();
+    fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let targets = dir.join("targets.json");
+    fs::write(&targets, serde_json::to_vec(&two_hosts()).unwrap()).unwrap();
+    let result_file = dir.join("result.json");
+
+    let args = |allow: Vec<(String, String, Vec<String>)>| PromoteArgs {
+        targets_file: targets.clone(),
+        origin: dir.join("origin"),
+        expected_base: None,
+        hosts: BTreeSet::new(),
+        planes: BTreeSet::new(),
+        signing_key_file: key_file.clone(),
+        published_at: Some(WHEN_1.to_string()),
+        request_id: "request-allow".to_string(),
+        result_file: result_file.clone(),
+        allow_units: allow,
+        rings: None,
+    };
+
+    // an unknown plane and a bad glob are usage errors and sign nothing
+    assert!(promote(
+        &args(vec![(
+            "host-z".into(),
+            "nixos".into(),
+            vec!["k3s.service".into()]
+        )]),
+        0
+    )
+    .is_err());
+    assert!(promote(
+        &args(vec![("host-a".into(), "nixos".into(), vec!["a b".into()])]),
+        0
+    )
+    .is_err());
+    assert!(!dir.join("origin/channels/stable.json").exists());
+
+    promote(
+        &args(vec![(
+            "host-a".into(),
+            "nixos".into(),
+            vec![
+                "system.slice".into(),
+                "k3s.service".into(),
+                "k3s.service".into(),
+            ],
+        )]),
+        0,
+    )
+    .expect("promote with an exemption");
+    let stable: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("origin/channels/stable.json")).unwrap())
+            .unwrap();
+    let payload =
+        String::from_utf8(BASE64.decode(stable["payload"].as_str().unwrap()).unwrap()).unwrap();
+    let set: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    let hosts = &set["deploymentSet"]["hosts"];
+    assert_eq!(
+        hosts["host-a"]["planes"]["nixos"]["allowUnits"],
+        serde_json::json!(["k3s.service", "system.slice"]),
+        "sorted, deduplicated, on the named plane"
+    );
+    assert!(hosts["host-b"]["planes"]["nixos"]
+        .get("allowUnits")
+        .is_none());
+
+    // the command line spelling
+    let parsed = parse_args(
+        &[
+            "--targets",
+            "t",
+            "--origin",
+            "o",
+            "--expected-base",
+            "none",
+            "--signing-key-file",
+            "k",
+            "--result",
+            "r",
+            "--request-id",
+            "x",
+            "--allow-units",
+            "h/nixos=a.service,b*",
+        ]
+        .map(String::from),
+    );
+    let parsed = parsed.expect("parse");
+    assert_eq!(
+        parsed.allow_units,
+        vec![(
+            "h".to_string(),
+            "nixos".to_string(),
+            vec!["a.service".to_string(), "b*".to_string()]
+        )]
+    );
+    assert!(parse_args(&["--allow-units", "nonsense"].map(String::from)).is_err());
+
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn the_receiver_target_carries_the_signed_allow_units_of_its_own_plane() {
+    let (public, key) = keys();
+    let mut hosts = two_hosts();
+    hosts
+        .get_mut("host-a")
+        .unwrap()
+        .planes
+        .get_mut("nixos")
+        .unwrap()
+        .allow_units = vec!["system.slice".to_string()];
+    let envelope = nixdeploy::release::sign_release(
+        DeploymentSet::new(hosts),
+        None,
+        WHEN_1.to_string(),
+        "release-1",
+        &key,
+    )
+    .expect("sign release");
+    let fetcher = OneFileFetcher {
+        body: String::from_utf8(envelope.canonical_bytes()).unwrap(),
+        urls: RefCell::new(Vec::new()),
+    };
+    let select = |host: &str| {
+        nixdeploy::manifest::fetch_and_verify(
+            &fetcher,
+            "https://r/stable.json",
+            &public,
+            host,
+            "nixos",
+        )
+        .expect("select")
+    };
+    assert_eq!(
+        select("host-a").allow_units,
+        vec!["system.slice".to_string()]
+    );
+    assert!(
+        select("host-b").allow_units.is_empty(),
+        "another host's exemption never reaches this one"
     );
 }

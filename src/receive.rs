@@ -1037,7 +1037,7 @@ fn activate_with_retry(
 }
 
 /// Runs the backend's dry-activate report, when one is configured and at least one unit is
-/// protected, and turns it into a `Held` outcome if activating `target` would disturb a
+/// protected (units the signed release lists in `allowUnits` for this artifact are released), and turns it into a `Held` outcome if activating `target` would disturb a
 /// protected unit.
 ///
 /// Returns `None` when the run should continue to activation. That includes the two
@@ -1046,7 +1046,7 @@ fn activate_with_retry(
 /// receiver must not pretend it did). An unavailable or failing preflight while `holdUnits`
 /// is non-empty IS a hold: the operator asked for protection and the evidence needed to
 /// grant it is missing.
-fn held_by_preflight(cfg: &ReceiverConfig, target: &str) -> Option<Outcome> {
+fn held_by_preflight(cfg: &ReceiverConfig, target: &str, allow: &[String]) -> Option<Outcome> {
     if cfg.hold_units.is_empty() && cfg.hold_on_stop.is_empty() {
         return None;
     }
@@ -1056,7 +1056,7 @@ fn held_by_preflight(cfg: &ReceiverConfig, target: &str) -> Option<Outcome> {
     match activate::preflight(&cfg.activation, target) {
         Ok(output) => {
             let reported = hold::parse_dry_activate(&output);
-            let units = hold::classify(&reported, &cfg.hold_units, &cfg.hold_on_stop, &[]);
+            let units = hold::classify(&reported, &cfg.hold_units, &cfg.hold_on_stop, allow);
             if units.is_empty() {
                 None
             } else {
@@ -1309,7 +1309,7 @@ fn converge_following(
     // After the ceiling decision and before any actuator: a hold must leave the machine
     // untouched, so there is nothing to roll back and nothing to pin. The target is
     // deliberately re-evaluated on the next run (see `hold.rs` and `Outcome::Held`).
-    if let Some(outcome) = held_by_preflight(cfg, &target.store_path) {
+    if let Some(outcome) = held_by_preflight(cfg, &target.store_path, &target.allow_units) {
         return outcome;
     }
 
@@ -2006,6 +2006,46 @@ mod tests {
             calls[1].contains(&"show-config".to_string()),
             "the fallback must be the deprecated alias, tried second: {:?}",
             calls[1]
+        );
+    }
+
+    #[test]
+    fn units_the_signed_release_allows_are_not_held() {
+        let json = r#"{
+            "manifest": { "url": "https://x/m.json", "publicKey": "k" },
+            "plane": { "name": "nixos", "backend": "nixos" },
+            "holdOnStop": ["*.slice"],
+            "holdUnits": ["k3s.service"],
+            "activation": {
+                "activate": "/bin/true",
+                "currentPath": "/bin/true",
+                "preflight": "/bin/sh -c 'echo would stop the following units: system.slice; echo would restart the following units: k3s.service'"
+            }
+        }"#;
+        let cfg: ReceiverConfig = serde_json::from_str(json).expect("parse");
+        let held = |allow: &[&str]| {
+            let allow: Vec<String> = allow.iter().map(|a| a.to_string()).collect();
+            held_by_preflight(&cfg, "/nix/store/x-system", &allow)
+        };
+        assert_eq!(
+            held(&[]),
+            Some(Outcome::Held {
+                units: vec!["k3s.service".to_string(), "system.slice".to_string()],
+                reason: HeldReason::RiskyUnits
+            })
+        );
+        assert_eq!(
+            held(&["system.slice"]),
+            Some(Outcome::Held {
+                units: vec!["k3s.service".to_string()],
+                reason: HeldReason::RiskyUnits
+            }),
+            "only the allowed unit is released"
+        );
+        assert_eq!(
+            held(&["system.slice", "k3s.*"]),
+            None,
+            "everything allowed: activation goes ahead"
         );
     }
 

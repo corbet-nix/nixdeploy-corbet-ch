@@ -79,6 +79,25 @@ pub struct ReleasePlaneEntry {
     pub artifact: Artifact,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<ReleaseBootSpec>,
+    /// Unit globs (`*` only, `hold.rs`) the operator releases from this receiver's hold lists
+    /// FOR THIS ARTIFACT: a closure that would stop `system.slice` or restart `k3s.service`
+    /// is held until a signed release says "this one may". Part of the signed set, so it
+    /// cannot be forged and a later release (rebuilt from a candidate without it) does not
+    /// inherit it for a different artifact. Omitted when empty, so every existing set keeps
+    /// its bytes and its id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_units: Vec<String>,
+}
+
+/// A unit glob in `allowUnits`: the unit-name alphabet plus `*`, bounded. Anything else
+/// (spaces, regex punctuation, an empty pattern) is refused at signing time rather than
+/// silently matching nothing or everything at the receiver.
+pub fn valid_unit_glob(glob: &str) -> bool {
+    !glob.is_empty()
+        && glob.len() <= 200
+        && glob.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '@' | '_' | '.' | ':' | '-' | '\\' | '*')
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -951,6 +970,14 @@ fn validate_set(set: &DeploymentSet) -> Vec<String> {
                     "name must equal backend {:?}",
                     plane.backend.as_str()
                 )));
+            }
+            for glob in &plane.allow_units {
+                if !valid_unit_glob(glob) {
+                    problems.push(prefix(&format!(
+                        "allowUnits entry {:?} is not a unit glob",
+                        glob
+                    )));
+                }
             }
             match plane.backend {
                 Backend::HomeManager => {

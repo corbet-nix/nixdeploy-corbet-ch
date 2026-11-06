@@ -364,6 +364,13 @@ receiver asks what the switch would stop, restart, start or reload before activa
 anything. If a reported unit matches and no allow pattern releases it, the run ends as `Held`
 and the machine is untouched.
 
+A held target is released by a SIGNED exemption, never by a machine-local override:
+`nixdeploy promote ... --allow-units HOST/PLANE=GLOB[,GLOB...]` (repeatable) writes
+`allowUnits` into that plane's entry of the deployment set before it is signed. It belongs to
+exactly that artifact (a later release built without it does not inherit it for another
+closure), changes the set's identity, and is omitted when empty so every existing set keeps its
+bytes. The receiver releases only the listed units; the rest of the report is still judged.
+
 Nothing is pinned: the next tick asks again, so a hold clears itself once the unit is no
 longer in transition. Both lists empty skips the preflight entirely, and a backend that declares
 no preflight never holds because it cannot predict. A preflight that cannot run is
