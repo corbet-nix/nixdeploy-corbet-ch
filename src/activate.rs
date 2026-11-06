@@ -31,6 +31,10 @@ pub struct ActivationAdapter {
     pub current_path: String,
     #[serde(default)]
     pub rollback: Option<String>,
+    /// Optional dry-activate command; absent for backends that cannot predict what a switch
+    /// would disturb. See `preflight` below and `nixdeploy.receiver.holdUnits`.
+    #[serde(default)]
+    pub preflight: Option<String>,
 }
 
 #[derive(Debug)]
@@ -44,6 +48,10 @@ pub enum AdapterError {
     /// adapter that does not honour `currentPath`'s contract ("printing the store path ...
     /// with no trailing content").
     EmptyOutput(String),
+    /// A caller asked for a dry-activate report from a backend that declares no `preflight`
+    /// command. `receive.rs` checks for that first; this variant keeps a mistaken call from
+    /// being read as "the report was empty, so nothing would be disturbed".
+    PreflightNotConfigured,
 }
 
 impl fmt::Display for AdapterError {
@@ -53,6 +61,9 @@ impl fmt::Display for AdapterError {
             AdapterError::Spawn(cmd, e) => write!(f, "running command {:?}: {}", cmd, e),
             AdapterError::EmptyOutput(cmd) => {
                 write!(f, "command {:?} printed no output", cmd)
+            }
+            AdapterError::PreflightNotConfigured => {
+                write!(f, "this backend declares no preflight command")
             }
         }
     }
@@ -225,6 +236,39 @@ pub fn rollback(
     let raw = run_raw(bin, &args);
     let observed_path = current_path(adapter)?;
     Ok(Some(RollbackAttempt { raw, observed_path }))
+}
+
+/// Runs `adapter.preflight <target>` and returns the report it printed on stdout, without
+/// interpreting it (see `hold.rs`). This is evidence, not a decision: it changes nothing and
+/// its exit status only says whether the prediction could be made at all.
+///
+/// Empty output is NOT an error here, unlike `run_capturing` for `currentPath`: a target that
+/// would disturb no units legitimately prints nothing relevant, and treating that as a broken
+/// probe would hold every such closure forever.
+pub fn preflight(adapter: &ActivationAdapter, target: &str) -> Result<String, AdapterError> {
+    let Some(cmd) = &adapter.preflight else {
+        return Err(AdapterError::PreflightNotConfigured);
+    };
+    let argv = tokenize(cmd).map_err(|e| AdapterError::Tokenize(cmd.clone(), e))?;
+    let (bin, base_args) = argv
+        .split_first()
+        .ok_or_else(|| AdapterError::Tokenize(cmd.clone(), "empty command".to_string()))?;
+    let mut args: Vec<String> = base_args.to_vec();
+    args.push(target.to_string());
+
+    let output = Command::new(bin)
+        .args(&args)
+        .output()
+        .map_err(|e| AdapterError::Spawn(cmd.clone(), e.to_string()))?;
+    if !output.status.success() {
+        return Err(AdapterError::Spawn(
+            cmd.clone(),
+            format!("exited {}", output.status),
+        ));
+    }
+    // The NixOS adapter merges stderr into stdout itself (`2>&1`). Accepting either stream
+    // here would let a backend that forgets to merge look like it would disturb nothing.
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 /// Runs a configured command line with explicit extra arguments appended, and reports how it
@@ -435,6 +479,7 @@ mod tests {
             activate: sh("exit 1"),
             current_path: sh("echo target-path"),
             rollback: None,
+            preflight: None,
         };
         let attempt = activate(&adapter, "target-path").expect("activate should run");
         assert!(
@@ -460,6 +505,7 @@ mod tests {
             activate: sh("exit 0"),
             current_path: sh("echo old-path"),
             rollback: None,
+            preflight: None,
         };
         let attempt = activate(&adapter, "new-path").expect("activate should run");
         assert!(!attempt.became);
@@ -473,6 +519,7 @@ mod tests {
             activate: sh("exit 0"),
             current_path: sh("echo target-path"),
             rollback: None,
+            preflight: None,
         };
         let attempt = activate(&adapter, "target-path").expect("activate should run");
         assert!(attempt.succeeded());
@@ -513,6 +560,7 @@ mod tests {
             activate: "true".to_string(),
             current_path: sh("true"),
             rollback: None,
+            preflight: None,
         };
         let err = current_path(&adapter).unwrap_err();
         assert!(matches!(err, AdapterError::EmptyOutput(_)));
@@ -550,6 +598,7 @@ mod tests {
             activate: "true".to_string(),
             current_path: "true".to_string(),
             rollback: None,
+            preflight: None,
         };
         assert!(matches!(rollback(&adapter, "previous-path"), Ok(None)));
     }

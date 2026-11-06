@@ -22,7 +22,7 @@ use nixdeploy::receive;
 use nixdeploy::rollout;
 use nixdeploy::verify_release;
 
-/// `EX_USAGE` from `sysexits.h`. Deliberately outside the 0-4 range `Outcome::exit_code`
+/// `EX_USAGE` from `sysexits.h`. Deliberately outside the 0-5 range `Outcome::exit_code`
 /// uses: "you called this binary wrong" must not be mistakable for "the machine refused" or
 /// any other outcome a run can produce, since those are the codes a supervisor is configured
 /// to interpret.

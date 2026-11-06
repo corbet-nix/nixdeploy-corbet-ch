@@ -14,7 +14,8 @@
 //! place of actually finding out what happened. Every variant carries the evidence for its
 //! own claim: `Converged` names both endpoints of the change, `AlreadyCurrent` names the
 //! revision it confirmed by re-reading `currentPath` (not the revision it assumed), `Refused`
-//! carries the exact byte counts that justified refusing, `Reimaged` names the signed boot
+//! carries the exact byte counts that justified refusing, `Held` names the units that would
+//! have been disturbed, `Reimaged` names the signed boot
 //! role, artifact and provider image, and
 //! `Failed` names the pipeline stage that broke. A success can only ever be constructed from
 //! a positive observation -- a re-read `currentPath`, a parsed narinfo, a health check that
@@ -26,7 +27,10 @@
 //! into "failed" would make the safe, deliberate choice indistinguishable from something
 //! having broken, and an operator (or an alert) that cannot tell those apart will eventually
 //! stop trusting either signal. `exit_code` and `is_error` both preserve this distinction;
-//! see their docs below.
+//! see their docs below. `Held` is the same kind of answer for a different guard: the
+//! activation would disturb a unit this machine protects, so the run declines to touch the
+//! machine at all and says which units it saw. Neither a refusal nor a hold is pinned state;
+//! a later run re-evaluates the same target.
 //!
 //! `Stage::HealthCheckUnavailable` vs `Stage::HealthCheckFailed` is the same principle
 //! applied one level down, to a real incident this design is reacting to: a health-gate
@@ -75,6 +79,20 @@ pub enum Outcome {
         ceiling: u64,
     },
 
+    /// Activation was deliberately not attempted because this backend's dry-activate report
+    /// named units the machine protects (`nixdeploy.receiver.holdUnits`). Like `Refused`
+    /// this is a correct answer, not a failure: the machine is untouched, nothing is
+    /// rolled back, and the target is NOT pinned, so the next run evaluates it again and
+    /// the hold clears itself once those units are no longer in transition.
+    ///
+    /// `units` is the classification evidence: the reported unit names that matched a hold
+    /// pattern and no allow pattern. It is empty only for `PreflightUnavailable`, where
+    /// there was no report to classify.
+    Held {
+        units: Vec<String>,
+        reason: HeldReason,
+    },
+
     /// A replacement of this machine with `image` was REQUESTED and the request was
     /// accepted -- not "this machine is now running that image", which is a claim this
     /// variant deliberately does not make and this binary could not honestly back.
@@ -115,6 +133,22 @@ pub enum RefusedReason {
     /// The delta computed by `delta.rs` (bytes of new store paths this machine would have
     /// to fetch) exceeded the configured ceiling.
     DeltaExceedsCeiling,
+}
+
+/// Why the receiver held instead of activating. Two variants because "the report said this
+/// would disturb a protected unit" and "we could not obtain a report at all" are different
+/// operator problems: the first is the guard working, the second is a broken or
+/// misconfigured preflight that must never be mistaken for "nothing would be disturbed".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HeldReason {
+    /// The dry-activate report named at least one unit matching `holdUnits` and no allow
+    /// pattern.
+    RiskyUnits,
+    /// `holdUnits` was non-empty, the backend declares a preflight command, and that command
+    /// could not run or exited non-zero. Failing closed here is deliberate: an unavailable
+    /// prediction is not evidence that activation is safe.
+    PreflightUnavailable,
 }
 
 /// Which stage of a run broke, for `Outcome::Failed`. Ordered roughly as a run proceeds
@@ -199,10 +233,11 @@ pub enum Stage {
 /// missing entry here would silently mean an outcome no alert rule can ever match, so
 /// `all_labels_are_the_wire_tags` below pins this list to the serialized form rather than
 /// leaving the two to drift.
-pub const OUTCOME_LABELS: [&str; 5] = [
+pub const OUTCOME_LABELS: [&str; 6] = [
     "converged",
     "alreadyCurrent",
     "refused",
+    "held",
     "reimaged",
     "failed",
 ];
@@ -218,6 +253,7 @@ impl Outcome {
             Outcome::Converged { .. } => "converged",
             Outcome::AlreadyCurrent { .. } => "alreadyCurrent",
             Outcome::Refused { .. } => "refused",
+            Outcome::Held { .. } => "held",
             Outcome::Reimaged { .. } => "reimaged",
             Outcome::Failed { .. } => "failed",
         }
@@ -237,9 +273,10 @@ impl Outcome {
     /// `SuccessExitStatus=` -- that configuration belongs to whoever wires this binary up,
     /// not to this library, which is exactly the "ceilings and policy are inputs, not
     /// opinions" rule the rest of this project follows. This repo's own systemd adapter
-    /// (`modules/adapters/systemd-scheduling.nix`) is one such caller and lists `1 2 3`;
+    /// (`modules/adapters/systemd-scheduling.nix`) is one such caller and lists `1 2 3 5`;
     /// without that, `AlreadyCurrent` -- the steady state of a converged fleet -- would put
-    /// every receiver unit into `failed` on every tick.
+    /// every receiver unit into `failed` on every tick, and a `Held` tick would look like a
+    /// broken receiver instead of a guard that declined.
     pub fn exit_code(&self) -> u8 {
         match self {
             Outcome::Converged { .. } => 0,
@@ -247,6 +284,7 @@ impl Outcome {
             Outcome::Reimaged { .. } => 2,
             Outcome::Refused { .. } => 3,
             Outcome::Failed { .. } => 4,
+            Outcome::Held { .. } => 5,
         }
     }
 
@@ -254,7 +292,8 @@ impl Outcome {
     /// instead of comparing `exit_code()` to zero -- because zero is not reserved for
     /// "nothing went wrong" here (see `exit_code`'s doc). Only `Failed` is ever an error:
     /// not `AlreadyCurrent` (there was nothing to do), not `Refused` (refusing was correct),
-    /// not `Reimaged` (the machine was deliberately replaced).
+    /// not `Held` (holding was the guard working), not `Reimaged` (the machine was
+    /// deliberately replaced).
     pub fn is_error(&self) -> bool {
         matches!(self, Outcome::Failed { .. })
     }
@@ -293,6 +332,45 @@ mod tests {
             failed.exit_code(),
             "a refusal and a failure must not share an exit code"
         );
+    }
+
+    #[test]
+    fn held_is_a_decline_not_an_error_and_names_its_reason() {
+        let risky = Outcome::Held {
+            units: vec!["k3s.service".to_string()],
+            reason: HeldReason::RiskyUnits,
+        };
+        assert!(
+            !risky.is_error(),
+            "holding a risky activation is the guard working, not a failure"
+        );
+        assert_eq!(risky.exit_code(), 5);
+        assert_ne!(
+            risky.exit_code(),
+            Outcome::Failed {
+                stage: Stage::Activate,
+                detail: "x".to_string(),
+            }
+            .exit_code(),
+            "a hold and a failure must not share an exit code"
+        );
+        let json = risky.serialize();
+        assert!(json.contains("\"outcome\":\"held\""));
+        assert!(json.contains("\"units\":[\"k3s.service\"]"));
+        assert!(json.contains("\"reason\":\"riskyUnits\""));
+
+        let unavailable = Outcome::Held {
+            units: Vec::new(),
+            reason: HeldReason::PreflightUnavailable,
+        };
+        assert!(!unavailable.is_error());
+        assert_ne!(
+            risky, unavailable,
+            "an unavailable preflight is not the same finding as a risky unit"
+        );
+        assert!(unavailable
+            .serialize()
+            .contains("\"reason\":\"preflightUnavailable\""));
     }
 
     #[test]
@@ -337,6 +415,10 @@ mod tests {
                 bytes: 1,
                 ceiling: 0,
             },
+            Outcome::Held {
+                units: vec!["k3s.service".to_string()],
+                reason: HeldReason::RiskyUnits,
+            },
             Outcome::Failed {
                 stage: Stage::Manifest,
                 detail: "x".to_string(),
@@ -369,6 +451,10 @@ mod tests {
                 reason: RefusedReason::DeltaExceedsCeiling,
                 bytes: 1,
                 ceiling: 0,
+            },
+            Outcome::Held {
+                units: vec!["k3s.service".to_string()],
+                reason: HeldReason::PreflightUnavailable,
             },
             Outcome::Reimaged {
                 role: BootRole::Primary,

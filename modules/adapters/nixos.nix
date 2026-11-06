@@ -1,10 +1,10 @@
 # modules/adapters/nixos.nix
 #
-# The reference activation adapter for `nixdeploy.backend = "nixos"`. Sets all five verbs
+# The reference activation adapter for `nixdeploy.backend = "nixos"`. Sets all six verbs
 # `modules/default.nix`'s `activationAdapter` submodule declares on
 # `nixdeploy.receiver.activation`, and applies the two of them that return configuration.
-# Everything below the header is the THREE COMMAND verbs -- `activate`, `currentPath`,
-# `rollback` -- built on NixOS's own generation/activation machinery. Nothing this file
+# Everything below the header is the FOUR COMMAND verbs -- `activate`, `currentPath`,
+# `rollback`, `preflight` -- built on NixOS's own generation/activation machinery. Nothing this file
 # invents: all of it verified against real NixOS/Nixpkgs source rather than assumed, because a
 # wrong guess here does not fail loudly, it activates the wrong thing or reports success for a
 # machine that didn't change.
@@ -236,6 +236,24 @@ let
 
     exec ${applyAndVerifyScript} "$target"
   '';
+
+  # Deliberately the SAME `$target/bin/switch-to-configuration` the activate path uses, not
+  # `nixos-rebuild dry-activate`: that would re-evaluate the target's own configuration on
+  # this machine, which is exactly the expensive and possibly-impossible step this receiver
+  # exists to avoid. The closure already carries its switch tool. `2>&1` keeps the report
+  # in one stream, because a backend that writes its unit list to stderr would otherwise
+  # look like a switch that would disturb nothing.
+  preflightScript = pkgs.writeShellScript "nixdeploy-nixos-preflight" ''
+    set -u
+    target="''${1:?nixdeploy-nixos-preflight: no store path given}"
+
+    if [ ! -x "$target/bin/switch-to-configuration" ]; then
+      echo "nixdeploy: nixos: $target/bin/switch-to-configuration is missing or not executable -- not a NixOS system closure?" >&2
+      exit 1
+    fi
+
+    exec "$target/bin/switch-to-configuration" dry-activate 2>&1
+  '';
 in
 {
   options.nixdeploy.nixos.tolerateFailedUnits = lib.mkOption {
@@ -262,6 +280,7 @@ in
         activate = "${activateScript}";
         currentPath = "${currentPathScript}";
         rollback = "${rollbackScript}";
+        preflight = "${preflightScript}";
 
         schedule = scheduling.mkSchedule;
         nixSettings = nixConf.mkNixSettings;

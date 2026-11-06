@@ -353,6 +353,23 @@ role names both an artifact and an image, it durably records the debt before ask
 provider to replace the machine (see the provisioning boundary above for the separate
 off-target case).
 
+## Holding an activation that would disturb a unit
+
+`nixdeploy.receiver.holdUnits` is a list of globs (`*` is the only wildcard) over whole unit
+names, and `holdOnStop` is a second list for parents such as `*.slice` and `*.target`, where
+only a stop or restart holds (stopping `system.slice` takes every unit in it down; starting a
+slice disturbs nothing). When either is non-empty and the backend supplies
+`activation.preflight` (NixOS: the closure's own `switch-to-configuration dry-activate`), the
+receiver asks what the switch would stop, restart, start or reload before activating
+anything. If a reported unit matches and no allow pattern releases it, the run ends as `Held`
+and the machine is untouched.
+
+Nothing is pinned: the next tick asks again, so a hold clears itself once the unit is no
+longer in transition. Both lists empty skips the preflight entirely, and a backend that declares
+no preflight never holds because it cannot predict. A preflight that cannot run is
+`Held` with reason `preflightUnavailable`, never a silent activation -- protecting a unit is
+worth nothing if a broken probe is read as "nothing would be disturbed".
+
 ## Pull is the floor
 
 Every managed machine converges on its own from the manifest, on its own timer,
@@ -375,6 +392,8 @@ Every run of the receiver ends in exactly one of:
 Converged { from, to }     — activation exited zero, health passed, exact path confirmed
 AlreadyCurrent { rev }     — no activation needed; exact path and health confirmed
 Refused { reason, bytes, ceiling }
+                           — safe, deliberate, and NOT a failure
+Held { units, reason }     — activation declined because it would disturb a protected unit
                            — safe, deliberate, and NOT a failure
 Failed { stage, detail }   — something broke; says which stage
 Reimaged { role, artifact, image }

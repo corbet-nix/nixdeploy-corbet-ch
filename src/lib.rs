@@ -22,6 +22,7 @@
 pub mod activate;
 pub mod atomicfile;
 pub mod delta;
+pub mod hold;
 pub mod manifest;
 pub mod metrics;
 pub mod outcome;
@@ -33,4 +34,4 @@ pub mod report;
 pub mod rollout;
 pub mod verify_release;
 
-pub use outcome::{Outcome, RefusedReason, Stage};
+pub use outcome::{HeldReason, Outcome, RefusedReason, Stage};

@@ -8,7 +8,7 @@
 //! an error exit, conflating the two probe-failure kinds, or collapsing exit codes back to
 //! 0/1) would fail it.
 
-use nixdeploy::{Outcome, RefusedReason, Stage};
+use nixdeploy::{HeldReason, Outcome, RefusedReason, Stage};
 
 #[test]
 fn refused_is_not_a_failure_exit() {
@@ -93,6 +93,10 @@ fn every_variant_has_a_distinct_exit_code() {
             bytes: 2,
             ceiling: 1,
         },
+        Outcome::Held {
+            units: vec!["k3s.service".to_string()],
+            reason: HeldReason::RiskyUnits,
+        },
         Outcome::Failed {
             stage: Stage::Manifest,
             detail: "signature did not verify".to_string(),
@@ -108,7 +112,7 @@ fn every_variant_has_a_distinct_exit_code() {
         codes.len()
     );
 
-    // Only Failed should ever be considered an error by is_error() -- the other four are
+    // Only Failed should ever be considered an error by is_error() -- the other five are
     // all legitimate, distinguishable non-error outcomes.
     let error_count = one_of_each.iter().filter(|o| o.is_error()).count();
     assert_eq!(

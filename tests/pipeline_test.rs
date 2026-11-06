@@ -30,7 +30,7 @@ use nixdeploy::delta::{Delta, DeltaError, LocalStore, Narinfo, NarinfoSource};
 use nixdeploy::manifest::{BootRole, Fetcher};
 use nixdeploy::publish::{publish, PublishArgs};
 use nixdeploy::receive::{CompatibilityFacts, DeltaSources, Env, ReceiverConfig};
-use nixdeploy::{Outcome, RefusedReason, Stage};
+use nixdeploy::{HeldReason, Outcome, RefusedReason, Stage};
 
 const OLD_PATH: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-system-old";
 const NEW_PATH: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-system-new";
@@ -366,6 +366,56 @@ impl Fixture {
 
         let path = self.dir.join("config.json");
         fs::write(&path, json).expect("write config");
+        path
+    }
+
+    /// A receiver config with a dry-activate preflight and the given hold patterns. The
+    /// activate command still writes the synthetic current-path marker, so every test here
+    /// can prove whether activation ran.
+    fn hold_config(&self, hold_units: &[&str], preflight: &str) -> PathBuf {
+        self.hold_config_stop(hold_units, &[], preflight)
+    }
+
+    /// `hold_config` with the stop-only list (`holdOnStop`) as well.
+    fn hold_config_stop(
+        &self,
+        hold_units: &[&str],
+        hold_on_stop: &[&str],
+        preflight: &str,
+    ) -> PathBuf {
+        let receiver_state = self.dir.join("hold-state");
+        fs::create_dir_all(&receiver_state).expect("create receiver state directory");
+        let activate = sh(&format!("printf %s $0 > {}", self.state.display()));
+        let current = sh(&format!("cat {}", self.state.display()));
+
+        let json = format!(
+            r#"{{
+                "manifest": {{ "url": "{url}", "publicKey": "{key}" }},
+                "plane": {{ "name": "nixos", "backend": "nixos" }},
+                "stateDirectory": "{state_directory}",
+                "maxInplaceDeltaBytes": 10000,
+                "holdUnits": {hold_units},
+                "holdOnStop": {hold_on_stop},
+                "activation": {{
+                    "activate": "{activate}",
+                    "currentPath": "{current}",
+                    "preflight": {preflight}
+                }},
+                "healthGate": [],
+                "metrics": {{}}
+            }}"#,
+            url = MANIFEST_URL,
+            key = self.public_key,
+            state_directory = receiver_state.display(),
+            hold_units = serde_json::to_string(hold_units).expect("serialize hold patterns"),
+            hold_on_stop = serde_json::to_string(hold_on_stop).expect("serialize hold patterns"),
+            activate = activate,
+            current = current,
+            preflight = serde_json::to_string(preflight).expect("serialize preflight command"),
+        );
+
+        let path = self.dir.join("hold-config.json");
+        fs::write(&path, json).expect("write hold config");
         path
     }
 
@@ -1570,6 +1620,147 @@ fn over_the_ceiling_with_no_reimage_command_refuses_and_stops() {
         metrics.contains("nixdeploy_delta_ceiling_bytes 499\n"),
         "{}",
         metrics
+    );
+}
+
+#[test]
+fn a_stop_of_system_slice_holds_the_target_but_a_start_of_a_slice_does_not() {
+    // The dry-activate line of a system.slice drop-in on the Frankfurt nodes: it would have taken k3s down.
+    let fixture = Fixture::new("hold-slice", None);
+    let config = fixture.hold_config_stop(
+        &[],
+        &["*.slice", "*.target"],
+        &sh(r#"echo "would stop the following units: system.slice""#),
+    );
+    let outcome = nixdeploy::receive::run_with(&config, &fixture.env(None));
+    assert_eq!(
+        outcome,
+        Outcome::Held {
+            units: vec!["system.slice".to_string()],
+            reason: HeldReason::RiskyUnits,
+        }
+    );
+    assert_eq!(
+        fixture.current_path(),
+        OLD_PATH,
+        "a hold must leave the machine where it was"
+    );
+
+    let fixture = Fixture::new("hold-slice-start", None);
+    let config = fixture.hold_config_stop(
+        &[],
+        &["*.slice", "*.target"],
+        &sh(r#"echo "would start the following units: foo.slice""#),
+    );
+    let outcome = nixdeploy::receive::run_with(&config, &fixture.env(None));
+    assert!(
+        !matches!(outcome, Outcome::Held { .. }),
+        "starting a slice disturbs nothing, got {:?}",
+        outcome
+    );
+}
+
+#[test]
+fn a_risky_unit_holds_the_target_and_never_runs_activate() {
+    let fixture = Fixture::new("hold-risky", None);
+    let config = fixture.hold_config(
+        &["k3s.service"],
+        &sh(r#"echo "would restart the following units: k3s.service, unrelated.service""#),
+    );
+    let env = fixture.env(None);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert_eq!(
+        outcome,
+        Outcome::Held {
+            units: vec!["k3s.service".to_string()],
+            reason: HeldReason::RiskyUnits,
+        },
+        "the report names a protected unit, so the run must decline instead of activating"
+    );
+    assert!(!outcome.is_error(), "a hold is a deliberate decline");
+    assert_eq!(
+        fixture.current_path(),
+        OLD_PATH,
+        "a hold must leave the machine exactly where it was"
+    );
+
+    // Nothing was pinned, so the next run evaluates the same target again. Pinning a hold
+    // would turn a temporary unit transition into a permanent refusal.
+    let again = nixdeploy::receive::run_with(&config, &fixture.env(None));
+    assert!(
+        matches!(again, Outcome::Held { .. }),
+        "the next run must re-evaluate the same target, got {:?}",
+        again
+    );
+}
+
+#[test]
+fn a_non_risky_report_activates_as_before() {
+    let fixture = Fixture::new("hold-clear", None);
+    let config = fixture.hold_config(
+        &["k3s.service"],
+        &sh(r#"echo "would restart the following units: unrelated.service""#),
+    );
+    let env = fixture.env(None);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert_eq!(
+        outcome,
+        Outcome::Converged {
+            from: OLD_PATH.to_string(),
+            to: NEW_PATH.to_string(),
+        },
+        "no reported unit matches holdUnits, so activation proceeds"
+    );
+    assert_eq!(fixture.current_path(), NEW_PATH);
+}
+
+#[test]
+fn a_preflight_that_cannot_run_holds_the_target() {
+    let fixture = Fixture::new("hold-unavailable", None);
+    let config = fixture.hold_config(&["k3s.service"], &sh("exit 3"));
+    let env = fixture.env(None);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert_eq!(
+        outcome,
+        Outcome::Held {
+            units: Vec::new(),
+            reason: HeldReason::PreflightUnavailable,
+        },
+        "an unavailable prediction is not evidence that activation is safe"
+    );
+    assert_eq!(
+        fixture.current_path(),
+        OLD_PATH,
+        "a hold must leave the machine untouched"
+    );
+}
+
+#[test]
+fn an_empty_hold_list_never_invokes_the_preflight() {
+    let fixture = Fixture::new("hold-empty", None);
+    let marker = fixture.dir.join("preflight-ran");
+    let config = fixture.hold_config(&[], &sh(&format!("printf ran > {}", marker.display())));
+    let env = fixture.env(None);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+
+    assert_eq!(
+        outcome,
+        Outcome::Converged {
+            from: OLD_PATH.to_string(),
+            to: NEW_PATH.to_string(),
+        },
+        "with no hold patterns, activation must behave exactly as before"
+    );
+    assert!(
+        !marker.exists(),
+        "holdUnits = [] must not run the preflight at all"
     );
 }
 

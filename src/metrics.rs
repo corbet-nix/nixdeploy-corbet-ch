@@ -289,6 +289,10 @@ mod tests {
                 bytes: 900,
                 ceiling: 500,
             },
+            Outcome::Held {
+                units: vec!["k3s.service".to_string()],
+                reason: crate::outcome::HeldReason::RiskyUnits,
+            },
             Outcome::Reimaged {
                 role: crate::manifest::BootRole::Primary,
                 artifact: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-primary".to_string(),

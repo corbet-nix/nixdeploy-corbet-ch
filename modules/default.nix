@@ -89,16 +89,33 @@ let
         '';
       };
 
+      preflight = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          Command that receives the target store path as its single argument, changes
+          nothing on the machine and prints what activating it would stop, restart or start
+          (the dry-activate report). The receiver reads that report only when
+          `nixdeploy.receiver.holdUnits` is non-empty, and holds the target instead of
+          activating it when a reported unit matches one of those patterns.
+
+          `null` means this backend cannot predict, the receiver then never holds. A backend
+          that declares this verb must keep it side-effect free: a dry-activate report is
+          evidence, and evidence that itself changes the machine would be a second
+          activation path nobody asked for.
+        '';
+      };
+
       # ---------------------------------------------------------------------------------
       # The two verbs below are EVAL-TIME FUNCTIONS returning configuration fragments, not
       # command lines the receiver ever runs. They are deliberately never written into the
-      # receiver's JSON config: `receiverConfig` further down names the three command
+      # receiver's JSON config: `receiverConfig` further down names the four command
       # fields above one at a time rather than serializing this submodule wholesale, both
       # because `builtins.toJSON` on a function is a hard error and because a config file
-      # that silently grew a fourth key would be a schema the Rust half never agreed to
+      # that silently grew a fifth key would be a schema the Rust half never agreed to
       # (`src/receive.rs`'s `ReceiverConfig` is the other side of that agreement).
       #
-      # They live in the SAME registry as the three above because they are keyed by the
+      # They live in the SAME registry as the four above because they are keyed by the
       # same fact -- `nixdeploy.backend` -- and answered by the same file. Splitting them
       # into a second per-backend registry would mean two places to forget to update when
       # a fourth backend arrives, keyed identically, for no separation anyone benefits
@@ -255,8 +272,10 @@ let
     stateDirectory = cfg.receiver.stateDirectory;
     maxInplaceDeltaBytes = cfg.receiver.maxInplaceDeltaBytes;
     activation = {
-      inherit (cfg.receiver.activation) activate currentPath rollback;
+      inherit (cfg.receiver.activation) activate currentPath rollback preflight;
     };
+    holdUnits = cfg.receiver.holdUnits;
+    holdOnStop = cfg.receiver.holdOnStop;
     healthGate = cfg.receiver.healthGate;
     retryFailedActivation = cfg.receiver.retryFailedActivation;
     nixBinary = cfg.receiver.nixBinary;
@@ -449,6 +468,32 @@ in
           store registration and the unit restarts that follow, on a machine that may have
           very little. When unsure, prefer a lower ceiling. Refusing costs a reimage;
           guessing high costs the machine.
+        '';
+      };
+
+      holdUnits = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "k3s.service" "bird*.service" "*.mount" ];
+        description = ''
+          Globs (`*` is the only wildcard) over whole unit names that an activation must not
+          touch: any restart, stop, start or reload of a matching unit holds the target.
+          Before activating a new target, the receiver asks this backend's
+          `activation.preflight` command what the switch would do to units. If any reported
+          unit matches (and no allow pattern releases it), the run ends as `Held`: the machine
+          is left untouched, and the next tick asks again because nothing about the target is
+          pinned. Both this and `holdOnStop` empty means the preflight is never run.
+        '';
+      };
+
+      holdOnStop = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "*.slice" "*.target" ];
+        description = ''
+          Like `holdUnits`, but only a STOP or RESTART of a matching unit holds; a start does
+          not. For parents of protected units: stopping `system.slice` takes every unit in it
+          down, starting a new slice disturbs nothing.
         '';
       };
 
@@ -838,11 +883,11 @@ in
         type = activationAdapter;
         description = ''
           Everything about this machine that depends on which Nix module system built it:
-          the three command verbs the receiver runs (`activate`, `currentPath`, `rollback`)
-          and the two configuration verbs this module calls at eval time (`schedule`,
-          `nixSettings`). Contributed by whichever adapter implements this machine's
-          backend, not hand-written per host: the point of an adapter registry is that the
-          same verbs are implemented once per platform rather than once per machine.
+          the four command verbs the receiver runs (`activate`, `currentPath`, `rollback`,
+          `preflight`) and the two configuration verbs this module calls at eval time
+          (`schedule`, `nixSettings`). Contributed by whichever adapter implements this
+          machine's backend, not hand-written per host: the point of an adapter registry is
+          that the same verbs are implemented once per platform rather than once per machine.
         '';
       };
     };

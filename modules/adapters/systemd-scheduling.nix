@@ -68,7 +68,7 @@
 #                                way to break a switch halfway through, read downstream as
 #                                "the thing being activated is broken" rather than "this unit
 #                                was started wrong". nixdeploy itself resolves NOTHING off
-#                                PATH: the three adapter command verbs, `receiver.nixBinary`
+#                                PATH: the four adapter command verbs, `receiver.nixBinary`
 #                                and every `receiver.healthGate` entry are absolute store
 #                                paths rendered by Nix. So the backend's own default stands.
 #
@@ -139,18 +139,18 @@
         ExecStart = lib.escapeShellArgs argv;
 
         # `Outcome::exit_code` (src/outcome.rs) deliberately does NOT collapse to POSIX's
-        # 0/non-zero: converged=0, alreadyCurrent=1, reimaged=2, refused=3, failed=4. Only
-        # the last is an error. Without this line the STEADY STATE of a converged fleet --
+        # 0/non-zero: converged=0, alreadyCurrent=1, reimaged=2, refused=3, failed=4,
+        # held=5. Only 4 is an error. Without this line the STEADY STATE of a converged fleet --
         # every machine reporting `alreadyCurrent` on every tick, which is what a working
         # deployment looks like -- would put every receiver unit into `failed`, turn
-        # `systemctl --failed` permanently red fleet-wide, and make `Refused` (documented
-        # everywhere in this repo as a first-class outcome and not an error) indistinguishable
-        # from a broken run at the one place a supervisor looks.
+        # `systemctl --failed` permanently red fleet-wide, and make `Refused` and `Held`
+        # (documented everywhere in this repo as first-class outcomes and not errors)
+        # indistinguishable from a broken run at the one place a supervisor looks.
         #
         # 4 is deliberately absent, and so is 64 (`EXIT_USAGE` in src/main.rs, "you invoked
         # this binary wrong") -- both must stay failures. `outcome.rs`'s own note says this
         # configuration belongs to whoever wires the binary up; this file is that.
-        SuccessExitStatus = "1 2 3";
+        SuccessExitStatus = "1 2 3 5";
 
         # The timer IS the retry, and it is the only one. A `Restart=` on a run that failed
         # because the network was down would retry on systemd's cadence rather than the

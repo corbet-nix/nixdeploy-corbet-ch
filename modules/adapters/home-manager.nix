@@ -174,7 +174,7 @@ let
             "XDG_CACHE_HOME=${cacheHome}"
           ];
           ExecStart = lib.escapeShellArgs argv;
-          SuccessExitStatus = "1 2 3";
+          SuccessExitStatus = "1 2 3 5";
           Restart = "no";
           TimeoutStartSec = "infinity";
           SyslogIdentifier = name;

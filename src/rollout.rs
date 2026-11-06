@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomicfile::write_atomic;
 use crate::manifest::parse_signing_key;
-use crate::outcome::Outcome;
+use crate::outcome::{HeldReason, Outcome};
 use crate::promote::{iso8601_utc, value_of, PromoteError, PromotionResult};
 use crate::release::{
     check_request, digest_id, read, selection_already_present, write_immutable, DeploymentSet,
@@ -502,6 +502,13 @@ pub fn verdict(
             "refused: delta of {} bytes exceeds its ceiling of {}",
             bytes, ceiling
         )),
+        // A hold is neither healthy nor a failed artifact. It stays pending so the ring
+        // cannot open on an unactivated host, while the next receiver tick gets another
+        // chance to clear it.
+        Outcome::Held { units, reason } => Verdict::Pending(match reason {
+            HeldReason::RiskyUnits => format!("held: would disturb {}", units.join(", ")),
+            HeldReason::PreflightUnavailable => "held: preflight unavailable".to_string(),
+        }),
         Outcome::Reimaged { .. } => Verdict::Pending("replacement requested".to_string()),
         Outcome::Failed { stage, detail } if stage_rejects_target(*stage) => {
             Verdict::Failed(format!("{:?}: {}", stage, detail))

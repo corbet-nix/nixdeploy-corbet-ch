@@ -29,14 +29,16 @@ use serde::{Deserialize, Serialize};
 use crate::activate;
 use crate::atomicfile;
 use crate::delta::{self, LocalStore, NarinfoSource};
+use crate::hold;
 use crate::manifest::{self, Backend, BootRole, Fetcher, HttpFetcher};
 use crate::metrics::{self, MetricsConfig, RunReport};
-use crate::outcome::{Outcome, RefusedReason, Stage};
+use crate::outcome::{HeldReason, Outcome, RefusedReason, Stage};
 use crate::report::{self, Report, ReportConfig, REPORT_VERSION};
 
 /// The receiver's on-disk config. Policy field names and nesting deliberately mirror
 /// `nixdeploy.receiver`'s own option paths in `modules/default.nix` (`manifest.url`,
-/// `manifest.publicKey`, `maxInplaceDeltaBytes`, `activation.*`, `healthGate`, `metrics.*`)
+/// `manifest.publicKey`, `maxInplaceDeltaBytes`, `holdUnits`, `activation.*`, `healthGate`,
+/// `metrics.*`)
 /// so whatever Nix code renders this file is a direct, mechanical transcription rather than
 /// a second policy schema. `stateDirectory` is the scheduler-owned exception: its default
 /// mirrors the systemd adapter's `StateDirectory=nixdeploy`, while another scheduler can
@@ -71,6 +73,15 @@ pub struct ReceiverConfig {
     pub host_key: Option<String>,
     #[serde(default)]
     pub max_inplace_delta_bytes: Option<u64>,
+    /// Globs (`*` only) over whole unit names: any change to a matching unit holds the target.
+    /// Both lists empty means the receiver never runs `activation.preflight` and activation
+    /// behaves exactly as it did before these options existed. See `hold.rs`.
+    #[serde(default)]
+    pub hold_units: Vec<String>,
+    /// Globs over whole unit names, for parents such as `*.slice` and `*.target`: only a stop
+    /// or restart holds, a start does not.
+    #[serde(default)]
+    pub hold_on_stop: Vec<String>,
     pub activation: activate::ActivationAdapter,
     #[serde(default)]
     pub health_gate: Vec<String>,
@@ -1025,6 +1036,52 @@ fn activate_with_retry(
     }
 }
 
+/// Runs the backend's dry-activate report, when one is configured and at least one unit is
+/// protected, and turns it into a `Held` outcome if activating `target` would disturb a
+/// protected unit.
+///
+/// Returns `None` when the run should continue to activation. That includes the two
+/// deliberate "no prediction, no hold" cases: `holdUnits` is empty (the preflight is not run
+/// at all) and the backend declares no preflight command (it cannot predict, so this
+/// receiver must not pretend it did). An unavailable or failing preflight while `holdUnits`
+/// is non-empty IS a hold: the operator asked for protection and the evidence needed to
+/// grant it is missing.
+fn held_by_preflight(cfg: &ReceiverConfig, target: &str) -> Option<Outcome> {
+    if cfg.hold_units.is_empty() && cfg.hold_on_stop.is_empty() {
+        return None;
+    }
+    // A backend without a preflight cannot predict, so it must not pretend it did.
+    cfg.activation.preflight.as_ref()?;
+
+    match activate::preflight(&cfg.activation, target) {
+        Ok(output) => {
+            let reported = hold::parse_dry_activate(&output);
+            let units = hold::classify(&reported, &cfg.hold_units, &cfg.hold_on_stop, &[]);
+            if units.is_empty() {
+                None
+            } else {
+                Some(Outcome::Held {
+                    units,
+                    reason: HeldReason::RiskyUnits,
+                })
+            }
+        }
+        Err(error) => {
+            // Printed rather than folded into the typed outcome: `Held` names the reason,
+            // and the operator needs the command's own failure text to fix it.
+            eprintln!(
+                "nixdeploy: preflight for {} could not run, holding because holdUnits is \
+                 configured: {}",
+                target, error
+            );
+            Some(Outcome::Held {
+                units: Vec::new(),
+                reason: HeldReason::PreflightUnavailable,
+            })
+        }
+    }
+}
+
 /// The whole pipeline, start to finish, returning at the first point that determines the
 /// run's outcome. Every early return here is a POSITIVE observation backing the `Outcome`
 /// it constructs -- see `outcome.rs`'s module doc for why that matters.
@@ -1247,6 +1304,13 @@ fn converge_following(
             .max_inplace_delta_bytes
             .expect("exceeds_ceiling is never true without a ceiling");
         return route_over_ceiling(cfg, env, measured, &target, computed.bytes, ceiling);
+    }
+
+    // After the ceiling decision and before any actuator: a hold must leave the machine
+    // untouched, so there is nothing to roll back and nothing to pin. The target is
+    // deliberately re-evaluated on the next run (see `hold.rs` and `Outcome::Held`).
+    if let Some(outcome) = held_by_preflight(cfg, &target.store_path) {
+        return outcome;
     }
 
     let recheck = || {
@@ -1725,10 +1789,12 @@ mod tests {
             "plane": { "name": "nixos", "backend": "nixos" },
             "stateDirectory": "/var/lib/nixdeploy-test",
             "maxInplaceDeltaBytes": 500000000,
+            "holdUnits": ["k3s\\.service"],
             "activation": {
                 "activate": "/nix/store/xxx-switch/bin/switch",
                 "currentPath": "/nix/store/xxx-switch/bin/current",
-                "rollback": null
+                "rollback": null,
+                "preflight": "/nix/store/xxx-switch/bin/preflight"
             },
             "healthGate": ["/nix/store/xxx-check/bin/check"],
             "reimage": {
@@ -1744,6 +1810,7 @@ mod tests {
         let cfg: ReceiverConfig = serde_json::from_str(json).expect("parse");
         assert_eq!(cfg.manifest.url, "https://example.org/manifest.json");
         assert_eq!(cfg.max_inplace_delta_bytes, Some(500_000_000));
+        assert_eq!(cfg.hold_units, vec!["k3s\\.service".to_string()]);
         assert_eq!(cfg.state_directory, Path::new("/var/lib/nixdeploy-test"));
         assert_eq!(cfg.health_gate.len(), 1);
         assert_eq!(
@@ -1751,6 +1818,10 @@ mod tests {
             "nixBinary should default when absent"
         );
         assert!(cfg.activation.rollback.is_none());
+        assert_eq!(
+            cfg.activation.preflight.as_deref(),
+            Some("/nix/store/xxx-switch/bin/preflight")
+        );
         let reimage = cfg.reimage.as_ref().expect("reimage request");
         assert_eq!(reimage.command, "/nix/store/xxx-provider/bin/reimage");
         assert_eq!(reimage.role, BootRole::Primary);
@@ -1776,6 +1847,9 @@ mod tests {
         assert!(cfg.reimage.is_none());
         assert!(!cfg.metrics.is_enabled());
         assert_eq!(cfg.max_inplace_delta_bytes, None);
+        assert!(cfg.hold_units.is_empty());
+        assert!(cfg.hold_on_stop.is_empty());
+        assert!(cfg.activation.preflight.is_none());
         assert_eq!(
             cfg.state_directory,
             Path::new("/var/lib/nixdeploy"),

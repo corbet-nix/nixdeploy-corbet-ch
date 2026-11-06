@@ -239,6 +239,10 @@ pub fn rejects_target(outcome: &Outcome) -> bool {
     match outcome {
         Outcome::Refused { .. } => true,
         Outcome::Failed { stage, .. } => stage_rejects_target(*stage),
+        // A hold says something about the MACHINE's current units, not about the artifact:
+        // the next run asks again, and a hold is never pinned. Treating it as a rejection
+        // would halt a rollout over a condition that may clear itself.
+        Outcome::Held { .. } => false,
         Outcome::Converged { .. } | Outcome::AlreadyCurrent { .. } | Outcome::Reimaged { .. } => {
             false
         }
