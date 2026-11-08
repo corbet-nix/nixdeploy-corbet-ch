@@ -88,42 +88,53 @@ pub fn feed(line: &str, current: &mut Event) -> Option<Event> {
     None
 }
 
-/// Reads one subscription to its end, calling `on_event` for every complete event. Returns
-/// `Ok(())` on a clean end of stream and an error for anything else; both mean "reconnect".
-fn subscribe_once(url: &str, mut on_event: impl FnMut(&Event)) -> Result<(), String> {
+/// Reads one subscription to its end, calling `on_event` for every complete event.
+///
+/// Returns `(connected, result)`: whether a stream was established at all, and `Ok(())` on a
+/// clean end of stream / an error for anything else. Both endings mean "reconnect"; the
+/// `connected` flag is what tells the caller whether the backoff may start over. A channel
+/// that accepts a connection and then drops it after a week must not resume at the ceiling a
+/// previous outage left it at.
+fn subscribe_once(url: &str, mut on_event: impl FnMut(&Event)) -> (bool, Result<(), String>) {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(READ_TIMEOUT)
         .build();
-    let response = agent
-        .get(url)
-        .set("accept", "text/event-stream")
-        .call()
-        .map_err(|e| format!("subscribing to {}: {}", url, e))?;
+    let response = match agent.get(url).set("accept", "text/event-stream").call() {
+        Ok(response) => response,
+        Err(error) => return (false, Err(format!("subscribing to {}: {}", url, error))),
+    };
     if response.status() != 200 {
-        return Err(format!(
-            "subscribing to {}: status {}",
-            url,
-            response.status()
-        ));
+        return (
+            false,
+            Err(format!(
+                "subscribing to {}: status {}",
+                url,
+                response.status()
+            )),
+        );
     }
     let mut reader = BufReader::new(response.into_reader());
     let mut current = Event::default();
     let mut line = String::new();
     loop {
         line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("reading {}: {}", url, e))?;
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(error) => return (true, Err(format!("reading {}: {}", url, error))),
+        };
         if n == 0 {
-            return Ok(());
+            return (true, Ok(()));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if current.data.len() + trimmed.len() > MAX_EVENT_BYTES {
-            return Err(format!(
-                "event from {} exceeds {} bytes; reconnecting",
-                url, MAX_EVENT_BYTES
-            ));
+            return (
+                true,
+                Err(format!(
+                    "event from {} exceeds {} bytes; reconnecting",
+                    url, MAX_EVENT_BYTES
+                )),
+            );
         }
         if let Some(event) = feed(trimmed, &mut current) {
             on_event(&event);
@@ -176,7 +187,7 @@ pub fn run(config_path: &Path) -> ! {
             announced = true;
         }
         let started = std::time::Instant::now();
-        let connected = subscribe_once(&url, |event| {
+        let (connected, result) = subscribe_once(&url, |event| {
             // The body is evidence that something changed, never authority: the run below
             // re-reads and verifies the signed pointer. Its size is logged because a sudden
             // change there is the first symptom of a publisher writing the wrong file.
@@ -187,7 +198,7 @@ pub fn run(config_path: &Path) -> ! {
             );
             run_receiver(config_path);
         });
-        match connected {
+        match result {
             Ok(()) => eprintln!("nixdeploy watch: the subscription ended; re-reading the head"),
             Err(detail) => eprintln!("nixdeploy watch: {}; re-reading the head", detail),
         }
@@ -195,8 +206,18 @@ pub fn run(config_path: &Path) -> ! {
         // When the notifier is up again its first event triggers a run anyway; this read is
         // what keeps a machine converging while it is not.
         run_receiver(config_path);
+        // A stream that was actually established and held for a while resets the backoff: the
+        // wait is for a channel that cannot be reached, not a penalty carried by a machine that
+        // reconnects once a week. A server that accepts and immediately closes is NOT a healthy
+        // channel, so that case keeps doubling (otherwise a broken notifier would be hit once a
+        // second forever).
+        let held = connected && started.elapsed() >= Duration::from_secs(30);
+        backoff = if held {
+            BACKOFF_START
+        } else {
+            (backoff * 2).min(BACKOFF_MAX)
+        };
         std::thread::sleep(backoff);
-        backoff = (backoff * 2).min(BACKOFF_MAX);
     }
 }
 
