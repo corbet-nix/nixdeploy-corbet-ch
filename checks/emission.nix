@@ -161,10 +161,11 @@ let
   # reading a default.
   notifyUrl = "https://rollout.example.org/nixdeploy/events";
   guardCommand = "/nix/store/00000000000000000000000000000000-example/bin/fra-guard";
-  watchOut = evalWith "nixos" (lib.recursiveUpdate receiverFixture {
+  watchFixture = lib.recursiveUpdate receiverFixture {
     nixdeploy.receiver.notify.url = notifyUrl;
     nixdeploy.receiver.holdWhile = guardCommand;
-  });
+  };
+  watchOut = evalWith "nixos" watchFixture;
   watchConfig = configJsonOf watchOut;
   homeWatchOut = evalWith "home-manager" (lib.recursiveUpdate homeReceiverFixture {
     nixdeploy.receiver.notify.url = notifyUrl;
@@ -264,6 +265,20 @@ let
 
   realServiceText = realNixos.systemd.units."${unitName}.service".text;
   realTimerText = realNixos.systemd.units."${unitName}.timer".text;
+
+  # The watch mode through NixOS's OWN unit generator, not the opaque stub: the strongest
+  # available statement is the rendered unit file, and the timer's absence.
+  realNixosWatch = (import (nixpkgs + "/nixos/lib/eval-config.nix") {
+    inherit system;
+    modules = [
+      nixdeployModule
+      backendAdapters.nixos
+      bareStubs
+      { nixdeploy.backend = "nixos"; }
+      watchFixture
+    ];
+  }).config;
+  realWatchServiceText = realNixosWatch.systemd.units."${unitName}-watch.service".text;
 
   realNixosPublisher = (import (nixpkgs + "/nixos/lib/eval-config.nix") {
     inherit system;
@@ -449,6 +464,13 @@ in
 
   # The event channel replaces the timer rather than adding to it: a machine with both would
   # poll again, which is the thing notify.url exists to remove.
+  (check "emission/real-nixos/watcher-unit-is-rendered-and-the-timer-is-gone"
+    (contains "nixdeploy" realWatchServiceText
+      && contains "watch" realWatchServiceText
+      && contains "Restart=always" realWatchServiceText
+      && !(realNixosWatch.systemd.units ? "${unitName}.timer"))
+    "expected NixOS to render a nixdeploy-receiver-watch.service running `watch` with Restart=always, and no receiver timer")
+
   (check "emission/nixos/notify-replaces-the-timer-with-one-watcher"
     ((!((watchOut.systemd.timers or { }) ? unitName))
       && watchOut.systemd.services."${unitName}-watch".wantedBy == [ "multi-user.target" ]
