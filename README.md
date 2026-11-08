@@ -391,6 +391,30 @@ deliver the fix for the thing that made the machine unreachable — and network
 configuration is itself something you deliver. Pull inverts that dependency. It
 also means machine count costs the publisher nothing.
 
+## An unchanged publication costs one small fetch
+
+A timer tick is not automatically a full check. The receiver records, with the target it last
+proved, the `sha256:` digest of the exact signed pointer bytes it verified, the digest of its
+rendered config, the machine's boot ID and — once the deferred boot-role actuator has run — that
+the boot target is settled. Every later tick fetches the pointer (about 11 KiB) and compares the
+digest. If the bytes are identical and the record still describes this boot, this config and the
+current path, the run ends `AlreadyCurrent` without repeating signature verification, the
+compatibility query, the health gate or boot reconciliation: none of them can have a different
+answer while all of those inputs are unchanged.
+
+This is a byte comparison, not an HTTP validator. An `ETag` is derived from the origin's mtime
+and size, so two publications in the same second with the same length can share one; a fast path
+built on it would silently skip a real publication. The digest of the received bytes cannot.
+
+Nothing is skipped that could have changed: a new publication, a reboot, a changed receiver
+config, a current path that drifted (a manual rollback), an outstanding rejected-target pin or
+reimage debt all fall through to the full pipeline — and the bytes already fetched are handed to
+the verifier, so a real new publication still converges on the next tick with no extra request.
+The one semantic consequence is deliberate: on an unchanged publication the per-tick health
+probe is not re-run. Its last passing result is exactly what the record means, and a health
+failure after convergence is the monitoring system's business, not a reason to re-verify an
+immutable document every minute.
+
 ## Outcomes are typed
 
 Every run of the receiver ends in exactly one of:

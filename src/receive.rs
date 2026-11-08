@@ -197,6 +197,50 @@ struct ConvergedState {
     /// must not look like one that converges cleanly (metrics read it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     converged_after_retry: Option<RetryRecord>,
+    /// Exactly which publication bytes, and which local inputs, made this record. Present only
+    /// when the run that wrote it verified a manifest AND could name the machine boot and the
+    /// receiver config it did so under; a record without it simply forces one full check (see
+    /// `observe_publication`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified: Option<VerifiedCheck>,
+}
+
+/// The reusable part of a successful check: the exact signed pointer bytes that were verified,
+/// and every local fact whose change could invalidate that verification.
+///
+/// The pointer is compared by DIGEST, not by a validator like an HTTP ETag. An ETag is
+/// derived from the origin's mtime and size, so two publications in the same second with the
+/// same byte length can share one -- a fast path built on that would silently skip a real
+/// publication. Hashing the bytes the receiver actually received cannot: identical bytes are
+/// the same signed document, and a different document always has a different digest. The
+/// pointer is ~11 KiB, so this costs one small transfer per tick and no verification work.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifiedCheck {
+    /// Bound to the configured URL: pointing a plane at a different origin must not inherit
+    /// this decision.
+    manifest_url: String,
+    /// `sha256:` digest of the exact body fetched from `manifest_url`.
+    manifest_sha256: String,
+    /// Digest of the rendered receiver config. A changed health gate, activator or key is a
+    /// different receiver policy and must be exercised, not skipped.
+    config_sha256: String,
+    /// `/proc/sys/kernel/random/boot_id` at verification time. A record from before a reboot
+    /// says nothing about this boot, so the first run after one is always a full check.
+    boot_id: String,
+    /// The signed artifact's closure digest, kept so an unchanged run still reports the exact
+    /// artifact a staged rollout gates on (`report.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closure_digest: Option<String>,
+    /// Whether the deferred boot-role reconciliation for this target has already completed.
+    ///
+    /// A target-changing run DELIBERATELY defers that actuator to the next tick (the new
+    /// closure may replace both this config and the command). So the record written by a
+    /// `Converged` run is not yet a check that everything for this target is done, and the
+    /// first tick after it must still take the full path. False also covers records written
+    /// before this field existed.
+    #[serde(default)]
+    boot_settled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,6 +299,10 @@ pub trait Env {
     fn compatibility_facts(&self, cfg: &ReceiverConfig) -> Result<CompatibilityFacts, String>;
     /// UNIX seconds, for the metrics timestamp. Injected so a test can pin it.
     fn now_unix(&self) -> u64;
+    /// This machine's boot identity (`/proc/sys/kernel/random/boot_id`). The unchanged-
+    /// publication fast path must not reuse a check from a previous boot, and a test needs a
+    /// fixed value instead of the host's real one.
+    fn boot_id(&self) -> Result<String, String>;
     /// Waits before the one retry of a failed activation (`activate_with_retry`). Injected so a
     /// test runs the retry without sitting through the real pause.
     fn pause(&self, duration: Duration);
@@ -350,6 +398,12 @@ impl Env for RealEnv {
     fn pause(&self, duration: Duration) {
         std::thread::sleep(duration);
     }
+
+    fn boot_id(&self) -> Result<String, String> {
+        fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map(|id| id.trim().to_string())
+            .map_err(|e| format!("reading /proc/sys/kernel/random/boot_id: {}", e))
+    }
 }
 
 fn local_system() -> String {
@@ -397,6 +451,13 @@ pub fn run_with(config_path: &Path, env: &dyn Env) -> Outcome {
             }
         }
     };
+    // The unchanged-publication fast path reuses a previous check only under the same
+    // receiver policy, so a changed config (a new health gate, activator or key) is never
+    // skipped. A config whose bytes cannot be read again is simply not reusable: the run
+    // still proceeds through the full path.
+    let config_digest = fs::read(config_path)
+        .ok()
+        .map(|bytes| crate::release::digest_id(&bytes));
 
     let owed = match load_reimage_owed(&cfg) {
         Ok(owed) => owed,
@@ -418,7 +479,7 @@ pub fn run_with(config_path: &Path, env: &dyn Env) -> Outcome {
         reimage_owed: owed.is_some(),
         ..Measured::default()
     };
-    let outcome = converge(&cfg, env, &mut measured);
+    let outcome = converge(&cfg, env, &mut measured, config_digest.as_deref());
 
     if matches!(
         outcome,
@@ -499,16 +560,70 @@ fn converged_path(cfg: &ReceiverConfig) -> PathBuf {
         .join(format!("converged-{}.json", cfg.plane.name))
 }
 
+/// The facts `record_converged` writes. Assembled from a verified [`manifest::Target`] on a
+/// full run, or from the previous record on an unchanged-publication run, so both paths write
+/// through this one function and a fast-path record can never drift from a full-path one.
+struct ConvergedFacts {
+    target: String,
+    deployment_set_id: Option<String>,
+    source_repository: Option<String>,
+    source_revision: Option<String>,
+    verified: Option<VerifiedCheck>,
+}
+
+impl ConvergedFacts {
+    fn from_target(
+        target: &manifest::Target,
+        config_digest: Option<&str>,
+        manifest_digest: &str,
+        url: &str,
+        boot_id: Option<String>,
+        boot_settled: bool,
+    ) -> Self {
+        // Every part of the reuse key must be known; a check that cannot name its boot or its
+        // config is simply not reusable, which costs one full run on the next tick.
+        let verified = match (config_digest, boot_id) {
+            (Some(config), Some(boot)) => Some(VerifiedCheck {
+                manifest_url: url.to_string(),
+                manifest_sha256: manifest_digest.to_string(),
+                config_sha256: config.to_string(),
+                boot_id: boot,
+                closure_digest: target
+                    .artifact
+                    .as_ref()
+                    .map(|artifact| artifact.closure_digest.clone()),
+                boot_settled,
+            }),
+            _ => None,
+        };
+        Self {
+            target: target.store_path.clone(),
+            deployment_set_id: target.deployment_set_id.clone(),
+            source_repository: target
+                .artifact
+                .as_ref()
+                .map(|artifact| artifact.provenance.source.repository.clone()),
+            source_revision: target.source_revision.clone(),
+            verified,
+        }
+    }
+
+    fn from_record(previous: &ConvergedState) -> Self {
+        Self {
+            target: previous.target.clone(),
+            deployment_set_id: previous.deployment_set_id.clone(),
+            source_repository: previous.source_repository.clone(),
+            source_revision: previous.source_revision.clone(),
+            verified: previous.verified.clone(),
+        }
+    }
+}
+
 /// Records the converged target and its source revision (see `ConvergedState`). Reporting
 /// only, like metrics: a machine that converged and then could not write this file has still
 /// converged. A record that cannot be refreshed is removed instead, because a stale record
 /// names a commit this machine may no longer run, and "unknown" beats a wrong answer.
-fn record_converged(
-    cfg: &ReceiverConfig,
-    env: &dyn Env,
-    target: &manifest::Target,
-    retry: RetryNote,
-) {
+fn record_converged(cfg: &ReceiverConfig, env: &dyn Env, facts: &ConvergedFacts, retry: RetryNote) {
     let path = converged_path(cfg);
     let converged_after_retry = match retry {
         RetryNote::None => None,
@@ -519,21 +634,19 @@ fn record_converged(
         RetryNote::KeepForSameTarget => fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<ConvergedState>(&bytes).ok())
-            .filter(|previous| previous.target == target.store_path)
+            .filter(|previous| previous.target == facts.target)
             .and_then(|previous| previous.converged_after_retry),
     };
     let state = ConvergedState {
         version: CONVERGED_STATE_VERSION,
         plane: cfg.plane.name.clone(),
-        target: target.store_path.clone(),
-        deployment_set_id: target.deployment_set_id.clone(),
-        source_repository: target
-            .artifact
-            .as_ref()
-            .map(|artifact| artifact.provenance.source.repository.clone()),
-        source_revision: target.source_revision.clone(),
+        target: facts.target.clone(),
+        deployment_set_id: facts.deployment_set_id.clone(),
+        source_repository: facts.source_repository.clone(),
+        source_revision: facts.source_revision.clone(),
         recorded_at: env.now_unix(),
         converged_after_retry,
+        verified: facts.verified.clone(),
     };
     let written = serde_json::to_vec_pretty(&state)
         .map_err(|e| format!("serializing converged state: {}", e))
@@ -554,6 +667,15 @@ fn record_converged(
             removed
         );
     }
+}
+
+/// The previous converged record, if there is one that is about this plane and this state
+/// version. Any failure or mismatch is reported as "no usable record": it only means the next
+/// run does full work instead of reusing a check, which is always safe.
+fn load_converged(cfg: &ReceiverConfig) -> Option<ConvergedState> {
+    let bytes = fs::read(converged_path(cfg)).ok()?;
+    let state: ConvergedState = serde_json::from_slice(&bytes).ok()?;
+    (state.version == CONVERGED_STATE_VERSION && state.plane == cfg.plane.name).then_some(state)
 }
 
 fn reimage_owed_path(cfg: &ReceiverConfig) -> PathBuf {
@@ -1082,11 +1204,124 @@ fn held_by_preflight(cfg: &ReceiverConfig, target: &str, allow: &[String]) -> Op
     }
 }
 
+/// Fetches the publication pointer once and decides whether this run may reuse the last
+/// successful check.
+///
+/// The pointer is ALWAYS fetched: that one small transfer is what "is there a new
+/// publication?" costs, and it is the only way to answer the question without trusting a
+/// validator that the origin (and, on some paths, a CDN) is free to synthesize from metadata.
+/// What the fast path removes is everything else a full run does -- signature verification,
+/// artifact compatibility, the `nix store info` query, the health gate, boot-role
+/// reconciliation, and the delta machinery -- none of which can have changed while the exact
+/// signed bytes, this machine's boot, its receiver config and its current path all still
+/// agree.
+fn observe_publication(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    config_digest: Option<&str>,
+    measured: &mut Measured,
+) -> Result<Publication, Outcome> {
+    let previous = load_converged(cfg);
+    let reusable = match (&previous, config_digest) {
+        (Some(previous), Some(config)) => can_reuse_previous_check(cfg, env, previous, config),
+        _ => false,
+    };
+
+    let body = env
+        .fetcher()
+        .get(&cfg.manifest.url)
+        .map_err(|detail| Outcome::Failed {
+            stage: Stage::Manifest,
+            detail: format!("fetching {}: {}", cfg.manifest.url, detail),
+        })?;
+    let digest = crate::release::digest_id(body.as_bytes());
+
+    if reusable {
+        if let Some(previous) = previous.as_ref() {
+            let same_bytes = previous
+                .verified
+                .as_ref()
+                .is_some_and(|verified| verified.manifest_sha256 == digest);
+            if same_bytes {
+                measured.deployment_set_id = previous.deployment_set_id.clone();
+                measured.target = Some(previous.target.clone());
+                measured.closure_digest = previous
+                    .verified
+                    .as_ref()
+                    .and_then(|verified| verified.closure_digest.clone());
+                // Refreshed so `nixdeploy_receiver_recorded_timestamp_seconds` keeps moving
+                // and the metrics path unit still fires after every run, exactly as it did
+                // when every run took the long road.
+                let facts = ConvergedFacts::from_record(previous);
+                record_converged(cfg, env, &facts, RetryNote::KeepForSameTarget);
+                return Ok(Publication::Unchanged {
+                    target: previous.target.clone(),
+                });
+            }
+        }
+    }
+
+    Ok(Publication::Changed { body, digest })
+}
+
+/// Whether the previous record may stand in for this run's verification.
+///
+/// Every condition is a fact whose change could make the old check say something untrue about
+/// THIS run: a different origin, a different receiver policy, a different boot, an
+/// outstanding rejection or reimage debt (the last run did not end in an unqualified
+/// success), or a current path that has drifted from the recorded target. Any doubt answers
+/// "no", which costs one full run.
+fn can_reuse_previous_check(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    previous: &ConvergedState,
+    config_digest: &str,
+) -> bool {
+    let Some(verified) = previous.verified.as_ref() else {
+        return false;
+    };
+    if verified.manifest_url != cfg.manifest.url || verified.config_sha256 != config_digest {
+        return false;
+    }
+    if !verified.boot_settled {
+        return false;
+    }
+    match env.boot_id() {
+        Ok(boot) if boot == verified.boot_id => {}
+        // An unreadable boot identity is not evidence of the same boot.
+        _ => return false,
+    }
+    if !matches!(load_reimage_owed(cfg), Ok(None)) {
+        return false;
+    }
+    if !matches!(load_rejected_target(cfg), Ok(None)) {
+        return false;
+    }
+    matches!(
+        activate::current_path(&cfg.activation),
+        Ok(current) if current == previous.target
+    )
+}
+
 /// The whole pipeline, start to finish, returning at the first point that determines the
 /// run's outcome. Every early return here is a POSITIVE observation backing the `Outcome`
 /// it constructs -- see `outcome.rs`'s module doc for why that matters.
-fn converge(cfg: &ReceiverConfig, env: &dyn Env, measured: &mut Measured) -> Outcome {
-    converge_following(cfg, env, measured, true)
+fn converge(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    measured: &mut Measured,
+    config_digest: Option<&str>,
+) -> Outcome {
+    converge_following(cfg, env, measured, config_digest, true)
+}
+
+/// What one run learned about the publication pointer before deciding how much work is needed.
+enum Publication {
+    /// The fetched body is the same signed document this plane last verified successfully,
+    /// and nothing local that check depended on has changed. `target` is that record's target.
+    Unchanged { target: String },
+    /// The body to run the full pipeline on, with the digest a success will record.
+    Changed { body: String, digest: String },
 }
 
 /// `converge`, once; `follow` says whether a pointer that moved during a retry's pause may start
@@ -1096,6 +1331,7 @@ fn converge_following(
     cfg: &ReceiverConfig,
     env: &dyn Env,
     measured: &mut Measured,
+    config_digest: Option<&str>,
     follow: bool,
 ) -> Outcome {
     let hostname = match cfg
@@ -1115,9 +1351,26 @@ fn converge_following(
 
     measured.host = Some(hostname.clone());
 
-    let target = match manifest::fetch_and_verify(
+    // One fetch of the publication pointer, always. It is compared by digest against the last
+    // successful check: identical bytes mean this machine was already proven to be on the
+    // signed target under the same receiver policy, in this boot, with a passing health gate
+    // and a reconciled boot role -- so none of that is repeated. Anything else (a new
+    // publication, a reboot, a changed config, a drift of the current path, an outstanding
+    // rejection or reimage debt) falls through to the full pipeline with the bytes already in
+    // hand.
+    let publication = match observe_publication(cfg, env, config_digest, measured) {
+        Ok(publication) => publication,
+        Err(outcome) => return outcome,
+    };
+    let (body, digest) = match publication {
+        Publication::Unchanged { target } => return Outcome::AlreadyCurrent { rev: target },
+        Publication::Changed { body, digest } => (body, digest),
+    };
+
+    let target = match manifest::verify_body(
         env.fetcher(),
         &cfg.manifest.url,
+        &body,
         &cfg.manifest.public_key,
         &hostname,
         &cfg.plane.name,
@@ -1263,7 +1516,16 @@ fn converge_following(
                 detail,
             };
         }
-        record_converged(cfg, env, &target, RetryNote::KeepForSameTarget);
+        let facts = ConvergedFacts::from_target(
+            &target,
+            config_digest,
+            &digest,
+            &cfg.manifest.url,
+            env.boot_id().ok(),
+            // The already-current path just ran (or has nothing to run) the boot actuator.
+            true,
+        );
+        record_converged(cfg, env, &facts, RetryNote::KeepForSameTarget);
         return Outcome::AlreadyCurrent { rev: current };
     }
 
@@ -1329,7 +1591,7 @@ fn converge_following(
         ActivationRun::Ended(outcome) => return outcome,
         ActivationRun::PointerMoved { detail } => {
             if follow {
-                return converge_following(cfg, env, measured, false);
+                return converge_following(cfg, env, measured, config_digest, false);
             }
             return Outcome::Failed {
                 stage: Stage::Activate,
@@ -1359,7 +1621,17 @@ fn converge_following(
                 Some(first_failure) => RetryNote::Retried(first_failure),
                 None => RetryNote::None,
             };
-            record_converged(cfg, env, &target, note);
+            let facts = ConvergedFacts::from_target(
+                &target,
+                config_digest,
+                &digest,
+                &cfg.manifest.url,
+                env.boot_id().ok(),
+                // This run deliberately deferred the boot actuator; the next tick must take
+                // the full path so it runs before any check may be reused.
+                cfg.boot_role_reconcile.is_none(),
+            );
+            record_converged(cfg, env, &facts, note);
             Outcome::Converged {
                 from: current,
                 to: target.store_path,

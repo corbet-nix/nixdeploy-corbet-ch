@@ -1385,41 +1385,51 @@ impl Env for ReceiverEnv {
         1_700_000_000
     }
     fn pause(&self, _duration: std::time::Duration) {}
+    fn boot_id(&self) -> Result<String, String> {
+        Ok("test-boot".to_string())
+    }
 }
 
 /// One-shot HTTP server standing in for the intake: answers the first request and returns its
 /// request line, headers and body.
 fn intake(status: u16) -> (String, mpsc::Receiver<(String, Vec<u8>)>) {
+    intake_requests(status, 1)
+}
+
+/// [`intake`] for a run that uploads more than once (a full check followed by unchanged ticks).
+fn intake_requests(status: u16, requests: usize) -> (String, mpsc::Receiver<(String, Vec<u8>)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut request_line = String::new();
-        reader.read_line(&mut request_line).unwrap();
-        let mut length = 0usize;
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let line = line.trim_end().to_ascii_lowercase();
-            if line.is_empty() {
-                break;
+        for _ in 0..requests {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end().to_ascii_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
             }
-            if let Some(value) = line.strip_prefix("content-length:") {
-                length = value.trim().parse().unwrap();
-            }
-        }
-        let mut body = vec![0u8; length];
-        reader.read_exact(&mut body).unwrap();
-        write!(
-            stream,
-            "HTTP/1.1 {} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            status
-        )
-        .unwrap();
-        tx.send((request_line.trim_end().to_string(), body))
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 {} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                status
+            )
             .unwrap();
+            tx.send((request_line.trim_end().to_string(), body))
+                .unwrap();
+        }
     });
     (format!("http://{}/nixdeploy", address), rx)
 }
@@ -1500,6 +1510,73 @@ fn a_real_receiver_run_reports_what_the_gate_needs_and_the_gate_opens_on_it() {
     assert_eq!(sent.reported_at, 1_700_000_000);
 
     // The intake installs it; the very next step sees the ring healthy.
+    report::store(&f.reports, &sent, sent.reported_at).expect("intake");
+    let view = open(f.run("request-1", &new, &base, 1100));
+    assert_eq!(ring(&view, "canary").phase, "soaking");
+}
+
+#[test]
+fn an_unchanged_tick_still_reports_the_exact_artifact_the_gate_needs() {
+    let f = Fleet::new("loop-unchanged");
+    let new = fleet(10);
+    let base = f
+        .plain("request-0", &fleet(0), None)
+        .outcome
+        .deployment_set_id
+        .unwrap();
+    open(f.run("request-1", &new, &base, 1000));
+    let stable = f.stable();
+
+    // Two runs against ONE unchanged channel, both reporting to the same intake: the first
+    // converges, the second is the unchanged-publication tick.
+    let (url, uploaded) = intake_requests(201, 2);
+    let config = receiver_config(&f, &url);
+    let env = ReceiverEnv {
+        host: "canary-1".to_string(),
+        fetcher: StableFetcher {
+            body: fs::read_to_string(f.origin.join("channels/stable.json")).unwrap(),
+        },
+    };
+    let target = leaf_target(&new, "canary-1");
+
+    assert_eq!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged {
+            from: store_path(1, "system"),
+            to: target.clone(),
+        }
+    );
+    let (_, first_body) = uploaded.recv().unwrap();
+    report::parse(&first_body).expect("the converging run's report parses");
+
+    // The unchanged tick must still say which exact artifact this host is healthy on: a
+    // staged rollout's gate reads reports, not the receiver's exit code.
+    let unchanged = nixdeploy::receive::run_with(&config, &env);
+    assert_eq!(
+        unchanged,
+        Outcome::AlreadyCurrent {
+            rev: target.clone()
+        }
+    );
+    let (_, second_body) = uploaded.recv().unwrap();
+    let sent = report::parse(&second_body).expect("the unchanged run's report parses");
+    assert_eq!(sent.outcome, unchanged);
+    assert_eq!(
+        sent.deployment_set_id.as_deref(),
+        Some(stable.deployment_set_id.as_str())
+    );
+    assert_eq!(sent.target.as_deref(), Some(target.as_str()));
+    assert_eq!(
+        sent.closure_digest.as_deref(),
+        Some(
+            new["canary-1"].planes["nixos"]
+                .artifact
+                .closure_digest
+                .as_str()
+        )
+    );
+
+    // That report alone takes the canary ring past its deadline check.
     report::store(&f.reports, &sent, sent.reported_at).expect("intake");
     let view = open(f.run("request-1", &new, &base, 1100));
     assert_eq!(ring(&view, "canary").phase, "soaking");

@@ -40,6 +40,8 @@ const RESCUE_ARTIFACT: &str = "/nix/store/ffffffffffffffffffffffffffffffff-nixre
 const RESCUE_IMAGE: &str = "image-host-a-nixrescue-2026-08";
 const MANIFEST_URL: &str = "https://example.org/nixdeploy/manifest.json";
 const IMAGE: &str = "image-host-a-2026-08";
+/// A second target used only by tests that move the published pointer.
+const OTHER_PATH: &str = "/nix/store/11111111111111111111111111111111-system-other";
 
 // ---------------------------------------------------------------------------------------
 // The world outside the process
@@ -121,6 +123,7 @@ struct TestEnv {
     pauses: RefCell<Vec<Duration>>,
     /// Run at each pause: how a test changes the world while the receiver waits to retry.
     on_pause: RefCell<Option<Box<dyn Fn()>>>,
+    boot_id: String,
 }
 
 impl Env for TestEnv {
@@ -161,6 +164,10 @@ impl Env for TestEnv {
         if let Some(hook) = self.on_pause.borrow().as_ref() {
             hook();
         }
+    }
+
+    fn boot_id(&self) -> Result<String, String> {
+        Ok(self.boot_id.clone())
     }
 }
 
@@ -311,6 +318,25 @@ impl Fixture {
 
     fn home_manager_config(&self, identity: &str) -> PathBuf {
         self.config_for_plane("home-manager", Some(identity), Some(10_000), None, false)
+    }
+
+    /// The ordinary config with one health-gate command, so a test can count how many runs
+    /// actually reached the full pipeline's post-check.
+    fn config_with_health_gate(&self, gate: &str) -> PathBuf {
+        let path = self.config(Some(10_000), None, true);
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("read receiver config"))
+                .expect("parse receiver config");
+        document
+            .as_object_mut()
+            .expect("config object")
+            .insert("healthGate".to_string(), serde_json::json!([gate]));
+        fs::write(
+            &path,
+            serde_json::to_vec_pretty(&document).expect("serialize config"),
+        )
+        .expect("write config with health gate");
+        path
     }
 
     fn config_for_plane(
@@ -722,6 +748,7 @@ impl Fixture {
             store_error: None,
             pauses: RefCell::new(Vec::new()),
             on_pause: RefCell::new(None),
+            boot_id: "test-boot".to_string(),
         }
     }
 
@@ -1349,6 +1376,165 @@ fn a_second_run_against_the_same_manifest_reports_already_current() {
         record.get("convergedAfterRetry").is_none(),
         "a clean convergence carries no retry note: {record}"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// The unchanged-publication fast path
+// ---------------------------------------------------------------------------------------
+
+/// The gate file a test uses to count full-pipeline runs: the health gate only runs on the
+/// full path, so one byte per invocation is the proof.
+fn counting_gate(fixture: &Fixture) -> (PathBuf, String) {
+    let gate = fixture.dir.join("gate-runs");
+    let command = sh(&format!("printf x >> {}", gate.display()));
+    (gate, command)
+}
+
+fn gate_runs(gate: &Path) -> usize {
+    fs::read(gate).map(|bytes| bytes.len()).unwrap_or(0)
+}
+
+#[test]
+fn an_unchanged_publication_after_convergence_does_no_full_check() {
+    let fixture = Fixture::new("fast-unchanged", None);
+    let (gate, command) = counting_gate(&fixture);
+    let config = fixture.config_with_health_gate(&command);
+    let env = fixture.env(None);
+
+    let first = nixdeploy::receive::run_with(&config, &env);
+    assert!(matches!(first, Outcome::Converged { .. }), "got {first:?}");
+    assert_eq!(gate_runs(&gate), 1, "the converging run checks health");
+
+    let second = nixdeploy::receive::run_with(&config, &env);
+    assert_eq!(
+        second,
+        Outcome::AlreadyCurrent {
+            rev: NEW_PATH.to_string()
+        }
+    );
+    assert_eq!(
+        gate_runs(&gate),
+        1,
+        "an unchanged publication must not run the health gate again"
+    );
+    assert_eq!(fixture.current_path(), NEW_PATH);
+}
+
+#[test]
+fn a_new_publication_still_converges_on_the_very_next_tick() {
+    let fixture = Fixture::new("fast-new-publication", None);
+    let (gate, command) = counting_gate(&fixture);
+    let config = fixture.config_with_health_gate(&command);
+    let mut env = fixture.env(None);
+
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::AlreadyCurrent { .. }
+    ));
+    let gate_before = gate_runs(&gate);
+
+    // A real publication moved the pointer to another target. The receiver must not treat
+    // "same as last time" as "same as now": the next tick has to verify and act.
+    republish(&fixture.dir, &fixture.manifest, OTHER_PATH);
+    env.present.insert(NEW_PATH.to_string());
+    env.present.insert(OTHER_PATH.to_string());
+
+    let third = nixdeploy::receive::run_with(&config, &env);
+    assert_eq!(
+        third,
+        Outcome::Converged {
+            from: NEW_PATH.to_string(),
+            to: OTHER_PATH.to_string(),
+        },
+        "a new publication must converge on the next tick, not be skipped"
+    );
+    assert_eq!(fixture.current_path(), OTHER_PATH);
+    assert_eq!(
+        gate_runs(&gate),
+        gate_before + 1,
+        "a new target is a full check"
+    );
+}
+
+#[test]
+fn a_current_path_that_drifted_forces_a_full_check() {
+    let fixture = Fixture::new("fast-drift", None);
+    let (gate, command) = counting_gate(&fixture);
+    let config = fixture.config_with_health_gate(&command);
+    let env = fixture.env(None);
+
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::AlreadyCurrent { .. }
+    ));
+    let gate_before = gate_runs(&gate);
+
+    // Simulate a manual rollback: the current path no longer matches the verified record.
+    fs::write(&fixture.state, OLD_PATH).expect("roll the current path back");
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    assert_eq!(
+        outcome,
+        Outcome::Converged {
+            from: OLD_PATH.to_string(),
+            to: NEW_PATH.to_string(),
+        },
+        "a drift from the verified target must be repaired, not assumed away"
+    );
+    assert_eq!(gate_runs(&gate), gate_before + 1);
+}
+
+#[test]
+fn a_reboot_forces_a_full_check_of_the_same_publication() {
+    let fixture = Fixture::new("fast-reboot", None);
+    let (gate, command) = counting_gate(&fixture);
+    let config = fixture.config_with_health_gate(&command);
+    let mut env = fixture.env(None);
+
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    let gate_before = gate_runs(&gate);
+
+    // Same publication, same target, but a different boot: the previous check cannot stand
+    // for this boot's health and boot-role state.
+    env.boot_id = "another-boot".to_string();
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    assert!(matches!(outcome, Outcome::AlreadyCurrent { .. }));
+    assert_eq!(gate_runs(&gate), gate_before + 1);
+}
+
+#[test]
+fn a_changed_receiver_config_forces_a_full_check() {
+    let fixture = Fixture::new("fast-config", None);
+    let (gate, command) = counting_gate(&fixture);
+    let config = fixture.config_with_health_gate(&command);
+    let env = fixture.env(None);
+
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    let gate_before = gate_runs(&gate);
+
+    // Same bytes but a different policy document: the operator changed the receiver, so the
+    // old check says nothing about the new one.
+    let mut bytes = fs::read(&config).expect("read config");
+    bytes.push(b' ');
+    fs::write(&config, bytes).expect("rewrite config");
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    assert!(matches!(outcome, Outcome::AlreadyCurrent { .. }));
+    assert_eq!(gate_runs(&gate), gate_before + 1);
 }
 
 #[test]

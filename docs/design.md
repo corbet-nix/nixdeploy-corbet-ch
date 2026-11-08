@@ -111,6 +111,14 @@ started from the active target's unit and config, sees that target already curre
 its boot-role actuator. This prevents a self-update from applying a newly signed rescue or
 primary artifact with the command embedded in the previous closure.
 
+A tick that finds the published pointer byte-identical to the one it last verified does not
+repeat that verification. The record of the last successful check names the pointer digest, the
+config digest, the boot ID and whether the deferred boot actuator is settled; all of those,
+plus the exact current path, must still hold. Whenever they do not — a new publication, a
+reboot, a config change, a drifted current path, a rejected pin or reimage debt — the run takes
+the full path, with the pointer bytes it already fetched. This keeps the cost of a steady-state
+minute at one small fetch without weakening what "already current" claims.
+
 There is still no separate controller-side reconciliation loop to keep correct alongside the
 main one.
 

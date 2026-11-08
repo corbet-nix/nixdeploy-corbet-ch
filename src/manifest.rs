@@ -349,11 +349,28 @@ pub fn fetch_and_verify(
     let body = fetcher
         .get(url)
         .map_err(|e| ManifestError::Fetch(url.to_string(), e))?;
+    verify_body(fetcher, url, &body, public_key, hostname, plane)
+}
 
+/// [`fetch_and_verify`] over manifest bytes that have ALREADY been fetched from `url`.
+///
+/// The receiver needs this for one reason: deciding whether the publication changed is
+/// itself a comparison of those bytes, so a run that fetches the pointer once must be able
+/// to hand the very bytes it compared to the verifier instead of fetching them a second
+/// time. `body` must be exactly what `fetcher.get(url)` returned; nothing here re-serializes
+/// or normalizes it (see this module's "Wire shape").
+pub fn verify_body(
+    fetcher: &dyn Fetcher,
+    url: &str,
+    body: &str,
+    public_key: &str,
+    hostname: &str,
+    plane: &str,
+) -> Result<Target, ManifestError> {
     // Schema v4 is a single signed envelope, so payload and signature move atomically. The
     // outer version marker is untrusted and used only to choose a parser; no path or target
     // is touched until release::verify_release has checked the signature over the payload.
-    let is_release_envelope = serde_json::from_str::<serde_json::Value>(&body)
+    let is_release_envelope = serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|value| value.get("envelopeVersion").cloned())
         .is_some();
@@ -367,7 +384,7 @@ pub fn fetch_and_verify(
     let signature_text = fetcher
         .get(&sig_url)
         .map_err(|e| ManifestError::Fetch(sig_url.clone(), e))?;
-    verify_and_select(&body, signature_text.trim(), public_key, hostname, plane)
+    verify_and_select(body, signature_text.trim(), public_key, hostname, plane)
 }
 
 /// The whole verify-then-parse-then-select pipeline, split out from `fetch_and_verify` so it
