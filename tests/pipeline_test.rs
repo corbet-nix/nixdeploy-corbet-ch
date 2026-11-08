@@ -1538,6 +1538,57 @@ fn a_changed_receiver_config_forces_a_full_check() {
 }
 
 #[test]
+fn a_record_from_before_the_fast_path_forces_one_full_check() {
+    let fixture = Fixture::new("fast-old-record", None);
+    let (gate, command) = counting_gate(&fixture);
+    let config = fixture.config_with_health_gate(&command);
+    let env = fixture.env(None);
+
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::AlreadyCurrent { .. }
+    ));
+    let gate_before = gate_runs(&gate);
+
+    // Exactly what an older binary wrote: the same record without the reuse block.
+    let record_path = fixture
+        .dir
+        .join("receiver-state")
+        .join("converged-nixos.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record_path).expect("read record"))
+            .expect("parse record");
+    record
+        .as_object_mut()
+        .expect("record object")
+        .remove("verified");
+    fs::write(
+        &record_path,
+        serde_json::to_vec_pretty(&record).expect("serialize record"),
+    )
+    .expect("write old-shaped record");
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    assert!(matches!(outcome, Outcome::AlreadyCurrent { .. }));
+    assert_eq!(
+        gate_runs(&gate),
+        gate_before + 1,
+        "a record that cannot name its publication must be re-established by a full check"
+    );
+    let refreshed: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record_path).expect("read record"))
+            .expect("parse record");
+    assert!(
+        refreshed.get("verified").is_some(),
+        "the full check upgrades the record: {refreshed}"
+    );
+}
+
+#[test]
 fn a_refused_run_records_no_converged_revision() {
     let fixture = Fixture::new("refused-no-record", None);
     let config = fixture.config(Some(1), None, false);

@@ -301,7 +301,8 @@ pub trait Env {
     fn now_unix(&self) -> u64;
     /// This machine's boot identity (`/proc/sys/kernel/random/boot_id`). The unchanged-
     /// publication fast path must not reuse a check from a previous boot, and a test needs a
-    /// fixed value instead of the host's real one.
+    /// fixed value instead of the host's real one. A platform that cannot answer this simply
+    /// never takes the fast path; it is not an error.
     fn boot_id(&self) -> Result<String, String>;
     /// Waits before the one retry of a failed activation (`activate_with_retry`). Injected so a
     /// test runs the retry without sitting through the real pause.
