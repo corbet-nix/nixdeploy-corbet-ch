@@ -149,6 +149,12 @@ pub enum HeldReason {
     /// could not run or exited non-zero. Failing closed here is deliberate: an unavailable
     /// prediction is not evidence that activation is safe.
     PreflightUnavailable,
+    /// The operator's `holdWhile` guard declined this activation. It is the receiver's one
+    /// open-ended "is this the right moment?" verb: a cluster that is not ready, a lease
+    /// another node holds, a maintenance window, a stop file. Non-zero holds, and a hold
+    /// never pins the target -- the question is re-asked on the next run, because the answer
+    /// is about the machine's surroundings and those change.
+    Guard,
 }
 
 /// Which stage of a run broke, for `Outcome::Failed`. Ordered roughly as a run proceeds

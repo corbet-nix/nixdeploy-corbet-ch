@@ -354,6 +354,21 @@ pub fn run_health_gate(commands: &[String]) -> HealthGateOutcome {
     HealthGateOutcome::Passed
 }
 
+/// Runs the operator's `holdWhile` guard. Zero means "the moment is right"; anything else
+/// holds. Unlike the health gate, a command that cannot run does NOT pass: an unanswerable
+/// "is it safe to switch now?" is not a yes (the same rule as `holdUnits`' preflight).
+pub fn run_guard(cmd: &str) -> Result<(), String> {
+    let argv = tokenize(cmd)?;
+    let (bin, args) = argv
+        .split_first()
+        .ok_or_else(|| "empty command".to_string())?;
+    match Command::new(bin).args(args).status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("exited {}", status)),
+        Err(e) => Err(format!("could not run: {}", e)),
+    }
+}
+
 fn run_raw(bin: &str, args: &[String]) -> RawCommandResult {
     match Command::new(bin).args(args).status() {
         Ok(status) => RawCommandResult::Ran {

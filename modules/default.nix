@@ -142,10 +142,13 @@ let
           primitive in the one file that must stay loadable under all four, which is the
           exact failure the adapter registry exists to prevent.
 
-          Called once with `receiver.job` -- `{ name, description, argv, intervalSeconds }`
-          -- and must return a configuration fragment, in whatever option vocabulary this
-          backend's own module system speaks, that runs `argv` at least every
-          `intervalSeconds`.
+          Called once with `receiver.job` -- `{ name, description, argv, intervalSeconds,
+          notify }` -- and must return a configuration fragment, in whatever option
+          vocabulary this backend's own module system speaks, that runs `argv` at least every
+          `intervalSeconds`. `notify` is either null (the timer is the mechanism) or
+          `{ url, argv }`: the adapter then installs a long-lived subscription instead of the
+          timer and runs that second `argv`. A backend that cannot supervise a long-lived
+          connection must refuse `notify` loudly rather than ignore it.
 
           `argv` is a LIST of already-absolute strings, not a command line, so that no
           adapter has to parse one: launchd wants a real argument vector
@@ -279,6 +282,14 @@ let
     healthGate = cfg.receiver.healthGate;
     retryFailedActivation = cfg.receiver.retryFailedActivation;
     nixBinary = cfg.receiver.nixBinary;
+  }
+  // optionalAttrs (cfg.receiver.holdWhile != null) {
+    inherit (cfg.receiver) holdWhile;
+  }
+  // optionalAttrs (cfg.receiver.notify.url != null) {
+    notify = {
+      inherit (cfg.receiver.notify) url;
+    };
   }
   // optionalAttrs (cfg.receiver.hostKey != null) {
     inherit (cfg.receiver) hostKey;
@@ -497,6 +508,32 @@ in
         '';
       };
 
+      holdWhile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = literalExpression ''"''${pkgs.writeShellScript "fra-guard" "exec /run/current-system/sw/bin/fra-guard"}"'';
+        description = ''
+          The operator's own pre-activation question, as one command line that must exit zero
+          for this run to activate. Non-zero means `Held` with reason `Guard`: the machine is
+          left exactly as it was, the target is NOT pinned, and the next event (or reconnect)
+          asks again. A command that cannot run holds too: an unanswerable "is now the moment?"
+          is not a yes.
+
+          This is the verb the node-local gates of a pull fleet need and that `holdUnits` and a
+          health gate cannot express: a cluster that is not ready, a `Lease` another node
+          holds, a maintenance window, a stop file. It is asked only when the target actually
+          differs from what the machine runs, so a healthy node never reports `Held` forever,
+          and it is asked AFTER the cheap target-specific checks (`holdUnits` preflight,
+          delta ceiling) so a definitive no from those wins.
+
+          One string, not a list: every check an operator composes answers the same question,
+          and one script keeps "in what order, and what does each answer mean" in one place.
+          The command runs with the receiver's privileges (root on a system plane), is
+          tokenized without a shell like every other command in this file, and sees the
+          receiver's environment.
+        '';
+      };
+
       httpConnections = mkOption {
         type = types.nullOr types.ints.positive;
         default = null;
@@ -676,6 +713,30 @@ in
         };
       };
 
+      notify = {
+        url = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          example = "https://rollout.corbet.ch/nixdeploy/events";
+          description = ''
+            The site notifier's Server-Sent-Events endpoint (`nixdeploy notify`). When set,
+            this plane's receiver is driven by a long-lived subscription instead of the timer:
+            the scheduled job becomes `nixdeploy watch`, which runs the ordinary receive
+            pipeline on every event, so `interval` is then unused.
+
+            The event carries no authority. It is a doorbell: the run it triggers fetches the
+            signed pointer and verifies the release signature exactly as a timer tick did, and
+            a subscription that ends is followed by one such read and an exponential backoff
+            (1 s .. 60 s) before reconnecting. That recovery read is the pull floor, which is
+            why leaving the timer off does not make the notifier load-bearing.
+
+            Null (the default) keeps the timer, so this option is a pure addition: a fleet
+            mid-migration can have both kinds of receiver, and a machine whose notifier is
+            retired falls back to `interval` by dropping this one line.
+          '';
+        };
+      };
+
       hostKey = mkOption {
         type = types.nullOr types.str;
         default = null;
@@ -774,6 +835,14 @@ in
           # reading" even when it happens to hold the default.
           argv = [ "${cfg.receiver.package}/bin/nixdeploy" "receive" "-config" cfg.receiver.configPath ];
           intervalSeconds = cfg.receiver.interval;
+          # The event-channel alternative to `interval`: null keeps the timer. The adapter
+          # receives both the URL (for `nixdeploy.notify`) and an argument vector (for the
+          # watcher unit), because a scheduling verb that had to build a command line would
+          # be one that knows what the binary's subcommands are.
+          notify = if cfg.receiver.notify.url == null then null else {
+            inherit (cfg.receiver.notify) url;
+            argv = [ "${cfg.receiver.package}/bin/nixdeploy" "watch" "-config" cfg.receiver.configPath ];
+          };
         };
         defaultText = literalExpression ''
           {
@@ -781,6 +850,7 @@ in
             description = "nixdeploy receiver: ...";
             argv = [ "''${receiver.package}/bin/nixdeploy" "receive" "-config" receiver.configPath ];
             intervalSeconds = receiver.interval;
+            notify = null;
           }
         '';
         description = ''
@@ -832,10 +902,13 @@ in
         type = types.ints.positive;
         default = 3600;
         description = ''
-          How often this machine checks the manifest on its own, in SECONDS. This repo
-          ships no push mechanism, so this interval is the whole delivery guarantee -- it
-          is a floor that an operator's own out-of-band "check now" poke could improve on,
-          and a poke that fails would cost nothing, because this interval still runs.
+          How often this machine checks the manifest on its own, in SECONDS. Without
+          `receiver.notify.url` this interval is the whole delivery guarantee -- it is a floor
+          that an operator's own out-of-band "check now" poke could improve on, and a poke that
+          fails would cost nothing, because this interval still runs. With a notifier
+          configured, the subscription is the mechanism and this value is unused: `nixdeploy
+          watch` re-reads the head once after every lost subscription and backs off, so there
+          is no steady-state poll to configure.
 
           Seconds, as a plain integer, rather than a systemd-flavoured duration string,
           because this value has to survive the trip through `activation.schedule` to a

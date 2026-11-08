@@ -508,6 +508,7 @@ pub fn verdict(
         Outcome::Held { units, reason } => Verdict::Pending(match reason {
             HeldReason::RiskyUnits => format!("held: would disturb {}", units.join(", ")),
             HeldReason::PreflightUnavailable => "held: preflight unavailable".to_string(),
+            HeldReason::Guard => "held: the node's own guard declined".to_string(),
         }),
         Outcome::Reimaged { .. } => Verdict::Pending("replacement requested".to_string()),
         Outcome::Failed { stage, detail } if stage_rejects_target(*stage) => {

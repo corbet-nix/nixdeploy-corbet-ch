@@ -156,6 +156,19 @@ let
     }).config;
 
   nixosOut = evalWith "nixos" receiverFixture;
+  # The event-channel receiver: no timer, one long-lived watcher, and the two new policy
+  # fields visible in the rendered config. Distinctive values so a check cannot pass by
+  # reading a default.
+  notifyUrl = "https://rollout.example.org/nixdeploy/events";
+  guardCommand = "/nix/store/00000000000000000000000000000000-example/bin/fra-guard";
+  watchOut = evalWith "nixos" (lib.recursiveUpdate receiverFixture {
+    nixdeploy.receiver.notify.url = notifyUrl;
+    nixdeploy.receiver.holdWhile = guardCommand;
+  });
+  watchConfig = configJsonOf watchOut;
+  homeWatchOut = evalWith "home-manager" (lib.recursiveUpdate homeReceiverFixture {
+    nixdeploy.receiver.notify.url = notifyUrl;
+  });
   smOut = evalWith "system-manager" receiverFixture;
   darwinOut = evalWith "nix-darwin" receiverFixture;
   homeOut = evalWith "home-manager" homeReceiverFixture;
@@ -433,6 +446,34 @@ in
     (!((svcOf nixosOut) ? wantedBy)
       && (timerOf nixosOut).wantedBy == [ "timers.target" ])
     "expected the service to have no wantedBy of its own and the timer to be the thing pulled into timers.target")
+
+  # The event channel replaces the timer rather than adding to it: a machine with both would
+  # poll again, which is the thing notify.url exists to remove.
+  (check "emission/nixos/notify-replaces-the-timer-with-one-watcher"
+    ((!((watchOut.systemd.timers or { }) ? unitName))
+      && watchOut.systemd.services."${unitName}-watch".wantedBy == [ "multi-user.target" ]
+      && watchOut.systemd.services."${unitName}-watch".restartIfChanged == false)
+    "expected notify.url to remove the timer and install a restart-always watcher pulled in by multi-user.target")
+
+  (check "emission/nixos/the-watcher-runs-the-watch-subcommand"
+    (contains "/bin/nixdeploy" watchOut.systemd.services."${unitName}-watch".serviceConfig.ExecStart
+      && contains "watch" watchOut.systemd.services."${unitName}-watch".serviceConfig.ExecStart
+      && watchOut.systemd.services."${unitName}-watch".serviceConfig.Restart == "always")
+    "expected the watcher to exec `nixdeploy watch -config ...` under Restart=always")
+
+  (check "emission/receiver-config-carries-notify-and-holdwhile"
+    (watchConfig.notify.url == notifyUrl && watchConfig.holdWhile == guardCommand)
+    "expected notify.url and holdWhile in the rendered receiver config, which is the schema src/receive.rs deserializes")
+
+  (check "emission/receiver-config-omits-the-new-fields-when-unset"
+    (!(nixosConfig ? notify) && !(nixosConfig ? holdWhile))
+    "expected a receiver with neither option set to render neither key, so an older binary sees the config it always saw")
+
+  # A backend that cannot supervise the subscription must refuse it, not silently keep the
+  # timer while the operator believes events are driving the machine.
+  (check "emission/home-manager/refuses-the-event-channel"
+    (throwsOnForce homeWatchOut.systemd)
+    "expected notify.url on a home-manager plane to fail evaluation instead of being ignored")
 
   (check "emission/nixos/timer-fires-on-the-configured-interval-in-seconds"
     ((timerOf nixosOut).timerConfig.OnUnitActiveSec == "${toString intervalSeconds}s"

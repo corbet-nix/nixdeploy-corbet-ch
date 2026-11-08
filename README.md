@@ -245,6 +245,12 @@ example, systemd linger) if the timer must run while that user is logged out.
             manifest.publicKey = "cache.example.org-1:<base64>";
             maxInplaceDeltaBytes = 500 * 1024 * 1024;  # your ceiling; there is no default
             interval = 3600;                           # seconds
+            # Optional: subscribe instead of polling. Setting the url removes the timer and
+            # runs `nixdeploy watch` against this endpoint (docs/event-channel.md).
+            # notify.url = "https://rollout.example.org/nixdeploy/events";
+            # Optional: one command that must exit zero before an activation (cluster ready,
+            # switch lease, maintenance window). Non-zero = Held, target not pinned.
+            # holdWhile = "/run/current-system/sw/bin/fra-guard";
             httpConnections = 4;
             downloadBufferSize = 64 * 1024 * 1024;
           };
@@ -380,11 +386,22 @@ worth nothing if a broken probe is read as "nothing would be disturbed".
 ## Pull is the floor
 
 Every managed machine converges on its own from the manifest, on its own timer,
-with no publisher in the loop. That is the whole delivery guarantee, and it is
-the only one this repo implements: there is no push mechanism here. A push, if an
-operator builds one, can only ever be a request to *check now* — it makes
-convergence prompt, and if it fails nothing is lost, because the machine was
-going to converge anyway.
+with no publisher in the loop. That is the whole delivery guarantee, and the
+timer is the only *mechanism* this repo requires: there is no push mechanism in
+the sense of "a sender that must reach the machine". A push, if an operator
+builds one, can only ever be a request to *check now* — it makes convergence
+prompt, and if it fails nothing is lost, because the machine was going to
+converge anyway.
+
+That is also exactly what the optional event channel is (`nixdeploy notify` +
+`nixdeploy watch`, `receiver.notify.url`): a long-lived subscription that
+tells a machine *when* to check, never *what* to run. The event carries a signed
+pointer and no authority; the run it triggers fetches and verifies the pointer
+itself. A subscription that ends is followed by one such read and an exponential
+backoff (1 s .. 60 s), so a node whose notifier is gone still converges — just
+later. What the channel removes is the steady-state poll: a fleet of 1000 no
+longer asks "anything new?" 1000 times a minute. See
+[`docs/event-channel.md`](docs/event-channel.md).
 
 This is deliberate. A delivery system that depends on reaching a machine cannot
 deliver the fix for the thing that made the machine unreachable — and network

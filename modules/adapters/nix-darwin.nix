@@ -189,7 +189,16 @@ let
   # the whole `activationAdapter.schedule` contract was read and one part of it has nowhere
   # to go here -- a silently-ignored argument and a deliberately-unusable one look identical
   # from the call site otherwise.
-  scheduleFragment = { name, description, argv, intervalSeconds }: {
+  scheduleFragment = { name, description, argv, intervalSeconds, notify ? null }:
+    if notify != null then
+      throw ''
+        nixdeploy: receiver.notify.url is not available on the nix-darwin backend.
+        The event channel is a systemd/SSE watcher; a launchd daemon would need its own
+        long-lived-connection supervision, which this adapter does not implement. Leave
+        notify.url unset on a Mac (the timer keeps working) or add the launchd watcher as
+        its own reviewed change.
+      ''
+    else {
     launchd.daemons.${name} = {
       serviceConfig = {
         # `Label` is deliberately not set. nix-darwin derives both the daemon's label and the

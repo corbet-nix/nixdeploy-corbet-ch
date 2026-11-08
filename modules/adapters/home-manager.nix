@@ -148,7 +148,14 @@ let
   # Linux Home Manager owns per-user systemd units. StateDirectory et al are valid in a
   # user manager and expand below XDG_STATE_HOME, XDG_CACHE_HOME and XDG_RUNTIME_DIR,
   # respectively; they do not create or consult a privileged account's home.
-  systemdSchedule = { name, description, argv, intervalSeconds }: {
+  # `notify` is accepted and refused, for the reason nix-darwin.nix states at length: the
+  # event channel is a systemd SYSTEM-unit watcher (`systemd-scheduling.nix`), and this adapter
+  # owns a user manager whose units are torn down with the user session. A user-plane watcher
+  # is a separate reviewed change, not a silently ignored option.
+  systemdSchedule = { name, description, argv, intervalSeconds, notify ? null }:
+    if notify != null then
+      throw "nixdeploy: receiver.notify.url is not available on the home-manager backend. Leave it unset (the timer keeps working) or add the user-systemd watcher as its own change."
+    else {
     systemd.user = {
       enable = true;
       services.${name} = {
@@ -196,7 +203,10 @@ let
   # primitive, so a tiny wrapper creates the same dedicated XDG state/cache directories
   # before execing the receiver and exposes their paths through the same environment names
   # systemd supplies.
-  launchdSchedule = { name, description, argv, intervalSeconds }:
+  launchdSchedule = { name, description, argv, intervalSeconds, notify ? null }:
+    if notify != null then
+      throw "nixdeploy: receiver.notify.url is not available on the home-manager/darwin backend."
+    else
     let
       stateDirectory = "${stateHome}/nixdeploy";
       cacheDirectory = "${cacheHome}/nixdeploy";

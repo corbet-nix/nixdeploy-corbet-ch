@@ -92,105 +92,161 @@
 { lib }:
 
 {
-  # mkSchedule :: { name, description, argv, intervalSeconds } -> attrs
+  # mkSchedule :: { name, description, argv, intervalSeconds, notify ? null } -> attrs
   #
   # Exactly the signature `activationAdapter.schedule` declares. Returns a systemd
   # service/timer pair in the option vocabulary both NixOS and system-manager share (both
   # build `systemd.services` and `systemd.timers` on nixpkgs' own unit-option definitions),
   # so neither adapter has to translate anything.
-  mkSchedule = { name, description, argv, intervalSeconds }: {
-    systemd.services.${name} = {
-      inherit description;
+  #
+  # `notify` is the event-channel alternative: when it is set, the timer is not installed at
+  # all and a second, long-lived unit runs `nixdeploy watch`, which holds the subscription and
+  # invokes the same receive pipeline in-process. The oneshot below stays declared in both
+  # modes -- it is what the watcher runs, and what an operator can start by hand.
+  mkSchedule = { name, description, argv, intervalSeconds, notify ? null }: {
+    # One `systemd` definition, built as an attrset merge, not three dotted definitions:
+    # `forward` (modules/adapters/apply.nix) reads `fragment.systemd` as one value, and a
+    # shallow `//` between two `{ systemd = ...; }` values would drop one of them silently.
+    systemd = {
+      services = {
+        ${name} = {
+          inherit description;
 
-      # Deliberately NO `wantedBy`: the timer below is the only thing that ever starts this.
-      # A service also pulled in by a target would run once at boot OUTSIDE the timer's own
-      # accounting, and `OnUnitActiveSec` measures from the last activation of the unit --
-      # so that stray run would silently shift every subsequent tick.
-      after = [ "network-online.target" "nix-daemon.socket" ];
-      wants = [ "network-online.target" ];
+          # Deliberately NO `wantedBy`: the timer below is the only thing that ever starts this.
+          # A service also pulled in by a target would run once at boot OUTSIDE the timer's own
+          # accounting, and `OnUnitActiveSec` measures from the last activation of the unit --
+          # so that stray run would silently shift every subsequent tick.
+          after = [ "network-online.target" "nix-daemon.socket" ];
+          wants = [ "network-online.target" ];
 
-      # This service is the process which invokes the activation. If the new closure changes
-      # this unit, NixOS's switch machinery would otherwise restart it while that very switch
-      # is still running, cancelling the caller before it can re-read the current path, run
-      # health checks, or roll back. The newly rendered unit is used on the next timer tick;
-      # the in-flight receiver must be allowed to finish under the unit which started it.
-      restartIfChanged = false;
+          # This service is the process which invokes the activation. If the new closure changes
+          # this unit, NixOS's switch machinery would otherwise restart it while that very switch
+          # is still running, cancelling the caller before it can re-read the current path, run
+          # health checks, or roll back. The newly rendered unit is used on the next timer tick;
+          # the in-flight receiver must be allowed to finish under the unit which started it.
+          restartIfChanged = false;
 
-      serviceConfig = {
-        Type = "oneshot";
+          serviceConfig = {
+            Type = "oneshot";
 
-        # Activation is privileged, but its process home and writable application state are
-        # not the privileged account's home. Let systemd create and own the conventional
-        # persistent, cache and runtime locations on both NixOS and system-manager hosts.
-        StateDirectory = "nixdeploy";
-        CacheDirectory = "nixdeploy";
-        RuntimeDirectory = "nixdeploy";
-        Environment = [
-          "HOME=/var/lib/nixdeploy"
-          "XDG_CACHE_HOME=/var/cache/nixdeploy"
-        ];
+            # Activation is privileged, but its process home and writable application state are
+            # not the privileged account's home. Let systemd create and own the conventional
+            # persistent, cache and runtime locations on both NixOS and system-manager hosts.
+            StateDirectory = "nixdeploy";
+            CacheDirectory = "nixdeploy";
+            RuntimeDirectory = "nixdeploy";
+            Environment = [
+              "HOME=/var/lib/nixdeploy"
+              "XDG_CACHE_HOME=/var/cache/nixdeploy"
+            ];
 
-        # `escapeShellArgs`, not a plain join: systemd re-splits `ExecStart` with its own
-        # quoting rules, and `configPath` is an operator-settable string that is not
-        # guaranteed to be a store path (see its own description). A path with a space in it
-        # would otherwise arrive at the receiver as two arguments, the second of which it
-        # ignores -- leaving a receiver reading its compiled-in default config path and
-        # reporting a Config-stage failure that names a file nobody configured.
-        ExecStart = lib.escapeShellArgs argv;
+            # `escapeShellArgs`, not a plain join: systemd re-splits `ExecStart` with its own
+            # quoting rules, and `configPath` is an operator-settable string that is not
+            # guaranteed to be a store path (see its own description). A path with a space in it
+            # would otherwise arrive at the receiver as two arguments, the second of which it
+            # ignores -- leaving a receiver reading its compiled-in default config path and
+            # reporting a Config-stage failure that names a file nobody configured.
+            ExecStart = lib.escapeShellArgs argv;
 
-        # `Outcome::exit_code` (src/outcome.rs) deliberately does NOT collapse to POSIX's
-        # 0/non-zero: converged=0, alreadyCurrent=1, reimaged=2, refused=3, failed=4,
-        # held=5. Only 4 is an error. Without this line the STEADY STATE of a converged fleet --
-        # every machine reporting `alreadyCurrent` on every tick, which is what a working
-        # deployment looks like -- would put every receiver unit into `failed`, turn
-        # `systemctl --failed` permanently red fleet-wide, and make `Refused` and `Held`
-        # (documented everywhere in this repo as first-class outcomes and not errors)
-        # indistinguishable from a broken run at the one place a supervisor looks.
+            # `Outcome::exit_code` (src/outcome.rs) deliberately does NOT collapse to POSIX's
+            # 0/non-zero: converged=0, alreadyCurrent=1, reimaged=2, refused=3, failed=4,
+            # held=5. Only 4 is an error. Without this line the STEADY STATE of a converged fleet --
+            # every machine reporting `alreadyCurrent` on every tick, which is what a working
+            # deployment looks like -- would put every receiver unit into `failed`, turn
+            # `systemctl --failed` permanently red fleet-wide, and make `Refused` and `Held`
+            # (documented everywhere in this repo as first-class outcomes and not errors)
+            # indistinguishable from a broken run at the one place a supervisor looks.
+            #
+            # 4 is deliberately absent, and so is 64 (`EXIT_USAGE` in src/main.rs, "you invoked
+            # this binary wrong") -- both must stay failures. `outcome.rs`'s own note says this
+            # configuration belongs to whoever wires the binary up; this file is that.
+            SuccessExitStatus = "1 2 3 5";
+
+            # The timer IS the retry, and it is the only one. A `Restart=` on a run that failed
+            # because the network was down would retry on systemd's cadence rather than the
+            # operator's `interval`, and a run that failed because the MANIFEST is wrong would
+            # retry forever at that same cadence for as long as it stays wrong.
+            Restart = "no";
+
+            # No finite value is defensible here. Anything short enough to catch a genuinely
+            # wedged run is also short enough to kill a legitimate closure fetch on a slow link,
+            # and a SIGTERM delivered in the middle of a switch is the one outcome worse than a
+            # slow one: a half-applied system nobody asked for. A run that does wedge blocks the
+            # next tick, because systemd will not start a second instance of a running oneshot --
+            # which is correct, since two concurrent activations of the same machine is worse
+            # than none.
+            TimeoutStartSec = "infinity";
+
+            SyslogIdentifier = name;
+          };
+        };
+      }
+      // lib.optionalAttrs (notify != null) {
+        # The event-channel unit. It is a daemon only in the sense that it holds a socket: every
+        # decision is still the oneshot above, run in-process by the same binary, so there is one
+        # implementation of convergence and the watch mode cannot drift from the timer mode.
         #
-        # 4 is deliberately absent, and so is 64 (`EXIT_USAGE` in src/main.rs, "you invoked
-        # this binary wrong") -- both must stay failures. `outcome.rs`'s own note says this
-        # configuration belongs to whoever wires the binary up; this file is that.
-        SuccessExitStatus = "1 2 3 5";
-
-        # The timer IS the retry, and it is the only one. A `Restart=` on a run that failed
-        # because the network was down would retry on systemd's cadence rather than the
-        # operator's `interval`, and a run that failed because the MANIFEST is wrong would
-        # retry forever at that same cadence for as long as it stays wrong.
-        Restart = "no";
-
-        # No finite value is defensible here. Anything short enough to catch a genuinely
-        # wedged run is also short enough to kill a legitimate closure fetch on a slow link,
-        # and a SIGTERM delivered in the middle of a switch is the one outcome worse than a
-        # slow one: a half-applied system nobody asked for. A run that does wedge blocks the
-        # next tick, because systemd will not start a second instance of a running oneshot --
-        # which is correct, since two concurrent activations of the same machine is worse
-        # than none.
-        TimeoutStartSec = "infinity";
-
-        SyslogIdentifier = name;
+        # `Restart=always` with a short delay is the whole supervision story. The watcher already
+        # has an internal backoff for a channel that is down; this covers a crash (a bug, an
+        # allocation failure) without turning a transient daemon exit into a machine that stops
+        # converging until someone notices.
+        #
+        # `restartIfChanged`/`stopIfChanged` match the oneshot's rule for the opposite reason: the
+        # NEW closure may change this unit, and restarting it mid-activation would kill the
+        # process performing the switch. The new unit is picked up the next time it restarts for
+        # its own reasons; until then the old one is the one that must be allowed to finish.
+        "${name}-watch" = {
+          description = "${description} (event subscription)";
+          wantedBy = [ "multi-user.target" ];
+          after = [ "network-online.target" "nix-daemon.socket" ];
+          wants = [ "network-online.target" ];
+          restartIfChanged = false;
+          stopIfChanged = false;
+          serviceConfig = {
+            # `exec`, not `simple`: a unit that is "started" before its first subscription attempt
+            # would hide a binary that cannot exec at all behind a running-looking daemon.
+            Type = "exec";
+            ExecStart = lib.escapeShellArgs notify.argv;
+            StateDirectory = "nixdeploy";
+            CacheDirectory = "nixdeploy";
+            RuntimeDirectory = "nixdeploy";
+            Environment = [
+              "HOME=/var/lib/nixdeploy"
+              "XDG_CACHE_HOME=/var/cache/nixdeploy"
+            ];
+            Restart = "always";
+            RestartSec = 5;
+            # An activation is allowed to take as long as it takes (the oneshot says the same);
+            # this unit stops only when the process stops, not when a run runs long.
+            TimeoutStartSec = "infinity";
+            TimeoutStopSec = "30s";
+            SyslogIdentifier = "${name}-watch";
+          };
+        };
       };
-    };
+    }
+    // lib.optionalAttrs (notify == null) {
+      timers.${name} = {
+        inherit description;
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          # NOT `interval`. This is the settle margin before the FIRST check after a boot, not
+          # a cadence: a machine that has just come back is disproportionately likely to be the
+          # one that is behind, and waiting a full interval to discover that is exactly
+          # backwards. One minute is a margin for routing to actually work
+          # (`network-online.target` is a promise about ordering, not about reachability), not
+          # a policy about how often to converge -- that policy is `interval`, and it is the
+          # operator's.
+          OnBootSec = "1min";
+          OnUnitActiveSec = "${toString intervalSeconds}s";
 
-    systemd.timers.${name} = {
-      inherit description;
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        # NOT `interval`. This is the settle margin before the FIRST check after a boot, not
-        # a cadence: a machine that has just come back is disproportionately likely to be the
-        # one that is behind, and waiting a full interval to discover that is exactly
-        # backwards. One minute is a margin for routing to actually work
-        # (`network-online.target` is a promise about ordering, not about reachability), not
-        # a policy about how often to converge -- that policy is `interval`, and it is the
-        # operator's.
-        OnBootSec = "1min";
-        OnUnitActiveSec = "${toString intervalSeconds}s";
-
-        # No `Persistent=`: it applies only to `OnCalendar=` timers, and with
-        # `OnBootSec`/`OnUnitActiveSec` a "missed" tick is not a concept -- the next one is
-        # always measured from the last run. No `RandomizedDelaySec=` either: a fleet all
-        # pointed at one manifest origin has a real thundering-herd question, but the right
-        # spread depends on how many machines there are, which this repo deliberately does
-        # not know. An operator who does adds it to this same timer, by name.
+          # No `Persistent=`: it applies only to `OnCalendar=` timers, and with
+          # `OnBootSec`/`OnUnitActiveSec` a "missed" tick is not a concept -- the next one is
+          # always measured from the last run. No `RandomizedDelaySec=` either: a fleet all
+          # pointed at one manifest origin has a real thundering-herd question, but the right
+          # spread depends on how many machines there are, which this repo deliberately does
+          # not know. An operator who does adds it to this same timer, by name.
+        };
       };
     };
   };

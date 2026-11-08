@@ -82,6 +82,19 @@ pub struct ReceiverConfig {
     /// or restart holds, a start does not.
     #[serde(default)]
     pub hold_on_stop: Vec<String>,
+    /// The operator's one open-ended pre-activation question, as a command line that must
+    /// exit zero for this run to activate. Non-zero means `Held` with reason `Guard`: the
+    /// machine is left exactly as it was and the target is NOT pinned, because the answer is
+    /// about the machine's surroundings (a cluster that is not ready, a lease another node
+    /// holds, a maintenance window) and those change without the target changing. A command
+    /// that cannot run holds too: an unanswerable "is now the moment?" is not a yes.
+    ///
+    /// Deliberately not a list. Every check an operator wants is geography -- the cluster,
+    /// the lease, the stop file, the DRBD roles -- and they all answer the same question;
+    /// composing them in one script keeps one place where "in what order, and what does each
+    /// one mean" is written down.
+    #[serde(default)]
+    pub hold_while: Option<String>,
     pub activation: activate::ActivationAdapter,
     #[serde(default)]
     pub health_gate: Vec<String>,
@@ -121,6 +134,19 @@ pub struct ReceiverConfig {
     /// (`report.rs`); a staged rollout (`rollout.rs`) will not open its next ring without it.
     #[serde(default)]
     pub report: ReportConfig,
+    /// The event channel this machine subscribes to instead of a timer (`nixdeploy watch`).
+    /// Read only by the watcher; a `receive` run ignores it, which is what lets one rendered
+    /// config drive both and lets an operator fall back to the timer by starting the other
+    /// unit, with no second config to drift.
+    #[serde(default)]
+    pub notify: Option<NotifyConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NotifyConfig {
+    /// The SSE endpoint of the site's notifier (`https://…/nixdeploy/events`).
+    pub url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1224,6 +1250,28 @@ fn held_by_preflight(cfg: &ReceiverConfig, target: &str, allow: &[String]) -> Op
     }
 }
 
+/// Runs `receiver.holdWhile`, the operator's pre-activation gate.
+///
+/// Returns `None` when no guard is configured or it said yes. A guard that declined, or
+/// could not run, yields `Held` and changes nothing else: no pin, no state, no activation.
+fn held_by_guard(cfg: &ReceiverConfig) -> Option<Outcome> {
+    let command = cfg.hold_while.as_ref()?;
+    match activate::run_guard(command) {
+        Ok(()) => None,
+        Err(detail) => {
+            eprintln!(
+                "nixdeploy: holdWhile declined this activation ({}): {}; the machine is \
+                 untouched, the target is not pinned and the next run asks again",
+                command, detail
+            );
+            Some(Outcome::Held {
+                units: Vec::new(),
+                reason: HeldReason::Guard,
+            })
+        }
+    }
+}
+
 /// Fetches and verifies the publication pointer, selects this plane's signed target, and
 /// decides whether this run may reuse the last successful check.
 ///
@@ -1607,6 +1655,11 @@ fn converge_following(
     // untouched, so there is nothing to roll back and nothing to pin. The target is
     // deliberately re-evaluated on the next run (see `hold.rs` and `Outcome::Held`).
     if let Some(outcome) = held_by_preflight(cfg, &target.store_path, &target.allow_units) {
+        return outcome;
+    }
+    // The operator's own "is it my turn / is the cluster safe" question, asked last so that
+    // the cheaper, target-specific checks have already spoken. A guard that cannot run holds.
+    if let Some(outcome) = held_by_guard(cfg) {
         return outcome;
     }
 

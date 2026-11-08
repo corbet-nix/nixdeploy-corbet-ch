@@ -21,6 +21,7 @@ use nixdeploy::publish;
 use nixdeploy::receive;
 use nixdeploy::rollout;
 use nixdeploy::verify_release;
+use nixdeploy::{notify, watch};
 
 /// `EX_USAGE` from `sysexits.h`. Deliberately outside the 0-5 range `Outcome::exit_code`
 /// uses: "you called this binary wrong" must not be mistakable for "the machine refused" or
@@ -40,6 +41,8 @@ fn main() -> ExitCode {
         "publish" => publish_main(rest),
         "promote" => promote_main(rest),
         "rollout" => rollout_main(rest),
+        "notify" => notify_main(rest),
+        "watch" => watch_main(rest),
         "recover" => recover_main(rest),
         "verify-release" => verify_release_main(rest),
         "-h" | "--help" | "help" => {
@@ -168,6 +171,44 @@ fn receive_main(args: &[String]) -> ExitCode {
     ExitCode::from(outcome.exit_code())
 }
 
+fn notify_main(args: &[String]) -> ExitCode {
+    let options = match notify::parse_args(args) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("nixdeploy notify: {}\n\n{}", error, notify::USAGE);
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let listen = notify::parse_listen(args);
+    let listener = match notify::bind(&listen) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("nixdeploy notify: binding {}: {}", listen, error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let addr = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or(listen);
+    println!(
+        "nixdeploy notify: serving {} on http://{}/events",
+        options.dir.join(&options.file).display(),
+        addr
+    );
+    notify::serve(listener, options);
+    // serve() only returns if the listener's incoming stream ends, which cannot happen for a
+    // bound listener except on a fatal error inside it.
+    ExitCode::FAILURE
+}
+
+fn watch_main(args: &[String]) -> ExitCode {
+    // `watch` reads the same config file `receive` does (its `notify.url` names the channel),
+    // so there is one rendered file and one place a plane's policy lives.
+    let config_path = receive::parse_args(args);
+    watch::run(&config_path)
+}
+
 fn publish_main(args: &[String]) -> ExitCode {
     let parsed = match publish::parse_args(args) {
         Ok(a) => a,
@@ -226,6 +267,15 @@ nixdeploy -- deliver a prebuilt closure to a machine that did not build it.
 
   nixdeploy recover --origin DIR --signing-key-file FILE
       Restore stable from the signed immutable journal without replaying queued work.
+
+  nixdeploy notify --dir DIR [--file stable.json] [--listen ADDR] ...
+      Serve the signed channel to subscribers as Server-Sent Events (one process
+      per site; read-only, holds no key). See `nixdeploy notify --help`.
+
+  nixdeploy watch -config PATH
+      Hold a subscription to `notify.url` from the receiver config and run the
+      ordinary receive pipeline on every event. Reconnect + one head read is the
+      fallback, so no timer is required.
 
   nixdeploy verify-release --release FILE --public-key KEY
       Verify a signed release and print every Nix store root it names.";

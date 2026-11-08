@@ -2574,3 +2574,125 @@ fn the_default_config_path_is_the_documented_one() {
         Path::new("/etc/nixdeploy/config.json")
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// holdWhile: the operator's pre-activation gate
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    /// The ordinary fixture config plus `holdWhile`. No hold lists, so the preflight is
+    /// never invoked and the guard is the only thing that can hold this run.
+    fn guard_config(&self, guard: &str) -> PathBuf {
+        let receiver_state = self.dir.join("guard-state");
+        fs::create_dir_all(&receiver_state).expect("create receiver state directory");
+        let activate = sh(&format!("printf %s $0 > {}", self.state.display()));
+        let current = sh(&format!("cat {}", self.state.display()));
+        let json = format!(
+            r#"{{
+                "manifest": {{ "url": "{url}", "publicKey": "{key}" }},
+                "plane": {{ "name": "nixos", "backend": "nixos" }},
+                "stateDirectory": "{state_directory}",
+                "maxInplaceDeltaBytes": 10000,
+                "holdWhile": {guard},
+                "activation": {{ "activate": "{activate}", "currentPath": "{current}" }},
+                "healthGate": [],
+                "metrics": {{}}
+            }}"#,
+            url = MANIFEST_URL,
+            key = self.public_key,
+            state_directory = receiver_state.display(),
+            guard = serde_json::to_string(guard).expect("serialize guard"),
+            activate = activate,
+            current = current,
+        );
+        let path = self.dir.join("guard-config.json");
+        fs::write(&path, json).expect("write guard config");
+        path
+    }
+}
+
+#[test]
+fn a_guard_that_declines_holds_and_pins_nothing() {
+    let fixture = Fixture::new("guard-hold", None);
+    let config = fixture.guard_config(&sh("exit 7"));
+    let outcome = nixdeploy::receive::run_with(&config, &fixture.env(None));
+
+    assert_eq!(
+        outcome,
+        Outcome::Held {
+            units: Vec::new(),
+            reason: HeldReason::Guard,
+        },
+        "a guard that exits non-zero must hold, whatever the target looks like"
+    );
+    assert_eq!(
+        fixture.current_path(),
+        OLD_PATH,
+        "a hold must leave the machine exactly where it was"
+    );
+    // A hold is about the surroundings, not the target: it must not pin, or a transient
+    // cluster condition would strand the node on a released-but-untaken build forever.
+    let again = nixdeploy::receive::run_with(&config, &fixture.env(None));
+    assert!(
+        matches!(
+            again,
+            Outcome::Held {
+                reason: HeldReason::Guard,
+                ..
+            }
+        ),
+        "the next run must ask the guard again, got {:?}",
+        again
+    );
+}
+
+#[test]
+fn a_guard_that_cannot_run_holds_rather_than_guessing() {
+    let fixture = Fixture::new("guard-unavailable", None);
+    let config = fixture.guard_config("/nix/store/does-not-exist/nixdeploy-guard");
+    let outcome = nixdeploy::receive::run_with(&config, &fixture.env(None));
+    assert_eq!(
+        outcome,
+        Outcome::Held {
+            units: Vec::new(),
+            reason: HeldReason::Guard,
+        },
+        "an unanswerable question is not a yes"
+    );
+    assert_eq!(fixture.current_path(), OLD_PATH);
+}
+
+#[test]
+fn a_guard_that_says_yes_changes_nothing_about_activation() {
+    let fixture = Fixture::new("guard-clear", None);
+    let marker = fixture.dir.join("guard-ran");
+    let config = fixture.guard_config(&sh(&format!("printf ran > {}", marker.display())));
+    let outcome = nixdeploy::receive::run_with(&config, &fixture.env(None));
+
+    assert_eq!(
+        outcome,
+        Outcome::Converged {
+            from: OLD_PATH.to_string(),
+            to: NEW_PATH.to_string(),
+        }
+    );
+    assert_eq!(fixture.current_path(), NEW_PATH);
+    assert!(marker.exists(), "the guard must have been asked");
+}
+
+#[test]
+fn an_already_current_machine_never_asks_the_guar() {
+    let fixture = Fixture::new("guard-current", None);
+    // The machine already runs the published target: a guard that would decline must not
+    // even be consulted, or a healthy node would report `Held` forever.
+    fs::write(&fixture.state, NEW_PATH).expect("put the machine on the new target");
+    let marker = fixture.dir.join("guard-ran-anyway");
+    let config = fixture.guard_config(&sh(&format!("printf ran > {}; exit 1", marker.display())));
+    let outcome = nixdeploy::receive::run_with(&config, &fixture.env(None));
+    assert!(
+        matches!(outcome, Outcome::AlreadyCurrent { .. }),
+        "expected AlreadyCurrent, got {:?}",
+        outcome
+    );
+    assert!(!marker.exists(), "the guard must not run for a no-op run");
+}

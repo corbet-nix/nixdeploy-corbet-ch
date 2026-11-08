@@ -25,6 +25,7 @@ pub mod delta;
 pub mod hold;
 pub mod manifest;
 pub mod metrics;
+pub mod notify;
 pub mod outcome;
 pub mod promote;
 pub mod publish;
@@ -33,5 +34,6 @@ pub mod release;
 pub mod report;
 pub mod rollout;
 pub mod verify_release;
+pub mod watch;
 
 pub use outcome::{HeldReason, Outcome, RefusedReason, Stage};

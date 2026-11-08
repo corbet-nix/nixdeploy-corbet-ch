@@ -125,9 +125,13 @@ main one.
 
 ## Why pull is the floor and push would only be an accelerator
 
-This repo ships no push mechanism at all: `receiver.interval` and the unit the
+By default this repo ships no push mechanism: `receiver.interval` and the unit the
 backend adapter schedules from it are the whole of delivery. The argument below
-is why that is sufficient rather than a missing feature.
+is why that is sufficient rather than a missing feature, and it is also the
+argument that makes the *optional* event channel safe: the channel added later
+(`notify` + `watch`, [`event-channel.md`](event-channel.md)) carries only a
+request to check now, and every reconnect that cannot be held is followed by one
+ordinary pull. Its bytes are untrusted; its message cannot activate anything.
 
 
 A push-only design ties delivery to reachability: the publisher must be able
@@ -155,7 +159,19 @@ This also means machine count costs the publisher nothing beyond the cache
 storage and manifest size — no persistent connection, no fleet of
 outstanding pushes to track the delivery state of, no accounting for which
 machines have and have not yet received something the publisher is
-responsible for confirming.
+responsible for confirming. The event channel keeps that property: the
+notifier is stateless and read-only, it tracks no delivery, and a fan-out
+event is one write per connection rather than a per-machine record.
+
+## Why a guard is separate from a hold on a unit
+
+`holdUnits` answers a question about the *artifact*: "would activating this
+disturb a unit I protect?" Its answer is a property of the target and the current system.
+`holdWhile` answers a question about the *moment*: is my cluster ready, does another node
+hold the switch lease, is there a maintenance window? That answer changes with nothing about
+the target, so a receiver must be able to be held without pinning the target — and it must
+re-ask on every event or reconnect. Keeping the two verbs separate is what stops a transient
+cluster condition from being recorded as a poisoned artifact.
 
 ## Why the ceiling is enforced receiver-side
 
