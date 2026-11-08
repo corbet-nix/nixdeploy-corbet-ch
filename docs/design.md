@@ -111,13 +111,14 @@ started from the active target's unit and config, sees that target already curre
 its boot-role actuator. This prevents a self-update from applying a newly signed rescue or
 primary artifact with the command embedded in the previous closure.
 
-A tick that finds the published pointer byte-identical to the one it last verified does not
-repeat that verification. The record of the last successful check names the pointer digest, the
-config digest, the boot ID and whether the deferred boot actuator is settled; all of those,
-plus the exact current path, must still hold. Whenever they do not — a new publication, a
-reboot, a config change, a drifted current path, a rejected pin or reimage debt — the run takes
-the full path, with the pointer bytes it already fetched. This keeps the cost of a steady-state
-minute at one small fetch without weakening what "already current" claims.
+A tick that finds this plane's signed entry unchanged from the one it last verified does not
+repeat the work that entry settles. The record names the entry digest, the config digest, the
+boot ID and whether the deferred boot actuator is done; all of those, plus the exact current
+path, must still hold. Whenever they do not — a changed target or boot artifact, a reboot, a
+config change, a drifted current path, a rejected pin or reimage debt — the run takes the full
+path, using the target it already verified. This keeps the cost of a steady-state minute at one
+signed fetch without weakening what "already current" claims, and it does not make a fleet-wide
+publication re-run every host's health gate for a target that did not move.
 
 There is still no separate controller-side reconciliation loop to keep correct alongside the
 main one.

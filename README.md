@@ -391,29 +391,37 @@ deliver the fix for the thing that made the machine unreachable — and network
 configuration is itself something you deliver. Pull inverts that dependency. It
 also means machine count costs the publisher nothing.
 
-## An unchanged publication costs one small fetch
+## An unchanged target costs one signed fetch
 
 A timer tick is not automatically a full check. The receiver records, with the target it last
-proved, the `sha256:` digest of the exact signed pointer bytes it verified, the digest of its
-rendered config, the machine's boot ID and — once the deferred boot-role actuator has run — that
-the boot target is settled. Every later tick fetches the pointer (about 11 KiB) and compares the
-digest. If the bytes are identical and the record still describes this boot, this config and the
-current path, the run ends `AlreadyCurrent` without repeating signature verification, the
-compatibility query, the health gate or boot reconciliation: none of them can have a different
-answer while all of those inputs are unchanged.
+proved, a `sha256:` digest of the signed plane entry it acted on — target closure, boot roles,
+backend, identity and released unit globs — plus the digest of its rendered config, the
+machine's boot ID and, once the deferred boot-role actuator has run, that the boot target is
+settled. Every later tick fetches the publication pointer, verifies its signature and selects
+this plane (a few milliseconds), then compares that entry digest. If the entry and the record's
+local facts still agree with the current path, the run ends `AlreadyCurrent` without the
+compatibility query, the health gate, boot reconciliation or the delta machinery: none of them
+can have a different answer while the signed entry this machine acts on is unchanged.
 
-This is a byte comparison, not an HTTP validator. An `ETag` is derived from the origin's mtime
-and size, so two publications in the same second with the same length can share one; a fast path
-built on it would silently skip a real publication. The digest of the received bytes cannot.
+The key is the signed plane entry, not the whole document. A fleet publication changes the
+deployment-set id, the source revision and other hosts' entries even when this machine's target
+does not move; treating those as a change would put every host back on the full path for every
+publication. The signature is still checked on every tick, so nothing the fast path skips can be
+influenced by an unauthenticated party.
 
-Nothing is skipped that could have changed: a new publication, a reboot, a changed receiver
-config, a current path that drifted (a manual rollback), an outstanding rejected-target pin or
-reimage debt all fall through to the full pipeline — and the bytes already fetched are handed to
-the verifier, so a real new publication still converges on the next tick with no extra request.
-The one semantic consequence is deliberate: on an unchanged publication the per-tick health
-probe is not re-run. Its last passing result is exactly what the record means, and a health
-failure after convergence is the monitoring system's business, not a reason to re-verify an
-immutable document every minute.
+An HTTP validator is deliberately not used. An `ETag` is derived from the origin's mtime and
+size (and the CDN in front of `boot.corbet.ch` answers a conditional request with 200, not 304),
+so two publications in the same second with the same length can share one; a fast path built on
+it would silently skip a real publication. Comparing a digest of what was actually signed cannot.
+
+Nothing is skipped that could have changed: a changed signed entry (including a changed boot
+artifact), a reboot, a changed receiver config, a current path that drifted (a manual rollback),
+an outstanding rejected-target pin or reimage debt all fall through to the full pipeline — and
+the target is already verified, so a real new publication still converges on the next tick with
+no extra request. The one semantic consequence is deliberate: while the signed entry is
+unchanged the per-tick health probe is not re-run. Its last passing result is exactly what the
+record means, and a health failure after convergence is the monitoring system's business, not a
+reason to re-verify an immutable target every minute.
 
 ## Outcomes are typed
 

@@ -1461,6 +1461,51 @@ fn a_new_publication_still_converges_on_the_very_next_tick() {
 }
 
 #[test]
+fn a_new_publication_for_other_planes_does_not_recheck_this_one() {
+    let fixture = Fixture::new("fast-other-plane", None);
+    let (gate, command) = counting_gate(&fixture);
+    let config = fixture.config_with_health_gate(&command);
+    let env = fixture.env(None);
+
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::AlreadyCurrent { .. }
+    ));
+    let gate_before = gate_runs(&gate);
+
+    // A new publication whose signed entry for THIS plane is unchanged (the revision moved,
+    // the target did not). The receiver still verifies it, but nothing this machine would do
+    // has changed, so the health gate and boot reconciliation must not run again.
+    republish(&fixture.dir, &fixture.manifest, NEW_PATH);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    assert!(
+        matches!(outcome, Outcome::AlreadyCurrent { .. }),
+        "got {outcome:?}"
+    );
+    assert_eq!(gate_runs(&gate), gate_before);
+
+    // ...while the record still tells the truth about which published commit names this
+    // closure: the newest one that does.
+    let record: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            fixture
+                .dir
+                .join("receiver-state")
+                .join("converged-nixos.json"),
+        )
+        .expect("read record"),
+    )
+    .expect("parse record");
+    assert_eq!(record["sourceRevision"], "rev-2");
+    assert_eq!(record["target"], NEW_PATH);
+}
+
+#[test]
 fn a_current_path_that_drifted_forces_a_full_check() {
     let fixture = Fixture::new("fast-drift", None);
     let (gate, command) = counting_gate(&fixture);

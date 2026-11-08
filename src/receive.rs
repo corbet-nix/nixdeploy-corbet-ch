@@ -205,23 +205,29 @@ struct ConvergedState {
     verified: Option<VerifiedCheck>,
 }
 
-/// The reusable part of a successful check: the exact signed pointer bytes that were verified,
-/// and every local fact whose change could invalidate that verification.
+/// The reusable part of a successful check: a digest of the exact signed plane entry the check
+/// acted on, and every local fact whose change could invalidate it.
 ///
-/// The pointer is compared by DIGEST, not by a validator like an HTTP ETag. An ETag is
-/// derived from the origin's mtime and size, so two publications in the same second with the
-/// same byte length can share one -- a fast path built on that would silently skip a real
-/// publication. Hashing the bytes the receiver actually received cannot: identical bytes are
-/// the same signed document, and a different document always has a different digest. The
-/// pointer is ~11 KiB, so this costs one small transfer per tick and no verification work.
+/// The entry digest covers what this receiver can act on -- the target closure, the signed boot
+/// roles, the backend, the identity and the released unit globs -- but NOT the fleet-wide
+/// deployment-set id, the source revision or `publishedAt`. Those change whenever any other host
+/// is published, and none of them can make this machine do anything different. Treating them as
+/// part of the key would put every host back on the full path for every fleet publication; the
+/// record's provenance is instead refreshed from the verified target on an unchanged run.
+///
+/// A byte-level comparison of the whole pointer was rejected for the same reason (and an ETag
+/// would be worse: it is derived from the origin's mtime and size, so two publications in the
+/// same second with the same length can share one). The signature is still verified on every
+/// tick; what the fast path removes is the work whose answer a signed, unchanged plane entry
+/// fixes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VerifiedCheck {
     /// Bound to the configured URL: pointing a plane at a different origin must not inherit
     /// this decision.
     manifest_url: String,
-    /// `sha256:` digest of the exact body fetched from `manifest_url`.
-    manifest_sha256: String,
+    /// `sha256:` digest of the verified plane entry (see `plane_entry_digest`).
+    plane_entry_sha256: String,
     /// Digest of the rendered receiver config. A changed health gate, activator or key is a
     /// different receiver policy and must be exercised, not skipped.
     config_sha256: String,
@@ -241,6 +247,29 @@ struct VerifiedCheck {
     /// before this field existed.
     #[serde(default)]
     boot_settled: bool,
+}
+
+/// The exact signed facts this plane can act on, hashed. Everything that changes what a run
+/// would DO is here; provenance that only changes what a run REPORTS is not.
+fn plane_entry_digest(target: &manifest::Target) -> String {
+    #[derive(Serialize)]
+    struct Entry<'a> {
+        backend: Backend,
+        identity: Option<&'a str>,
+        target: &'a str,
+        boot: Option<&'a manifest::BootSpec>,
+        allow_units: &'a [String],
+    }
+    let entry = Entry {
+        backend: target.backend,
+        identity: target.identity.as_deref(),
+        target: &target.store_path,
+        boot: target.boot.as_ref(),
+        allow_units: &target.allow_units,
+    };
+    crate::release::digest_id(
+        &serde_json::to_vec(&entry).expect("a Target's actionable fields always serialize"),
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -576,7 +605,7 @@ impl ConvergedFacts {
     fn from_target(
         target: &manifest::Target,
         config_digest: Option<&str>,
-        manifest_digest: &str,
+        entry_digest: &str,
         url: &str,
         boot_id: Option<String>,
         boot_settled: bool,
@@ -586,7 +615,7 @@ impl ConvergedFacts {
         let verified = match (config_digest, boot_id) {
             (Some(config), Some(boot)) => Some(VerifiedCheck {
                 manifest_url: url.to_string(),
-                manifest_sha256: manifest_digest.to_string(),
+                plane_entry_sha256: entry_digest.to_string(),
                 config_sha256: config.to_string(),
                 boot_id: boot,
                 closure_digest: target
@@ -606,16 +635,6 @@ impl ConvergedFacts {
                 .map(|artifact| artifact.provenance.source.repository.clone()),
             source_revision: target.source_revision.clone(),
             verified,
-        }
-    }
-
-    fn from_record(previous: &ConvergedState) -> Self {
-        Self {
-            target: previous.target.clone(),
-            deployment_set_id: previous.deployment_set_id.clone(),
-            source_repository: previous.source_repository.clone(),
-            source_revision: previous.source_revision.clone(),
-            verified: previous.verified.clone(),
         }
     }
 }
@@ -1205,29 +1224,22 @@ fn held_by_preflight(cfg: &ReceiverConfig, target: &str, allow: &[String]) -> Op
     }
 }
 
-/// Fetches the publication pointer once and decides whether this run may reuse the last
-/// successful check.
+/// Fetches and verifies the publication pointer, selects this plane's signed target, and
+/// decides whether this run may reuse the last successful check.
 ///
-/// The pointer is ALWAYS fetched: that one small transfer is what "is there a new
-/// publication?" costs, and it is the only way to answer the question without trusting a
-/// validator that the origin (and, on some paths, a CDN) is free to synthesize from metadata.
-/// What the fast path removes is everything else a full run does -- signature verification,
-/// artifact compatibility, the `nix store info` query, the health gate, boot-role
-/// reconciliation, and the delta machinery -- none of which can have changed while the exact
-/// signed bytes, this machine's boot, its receiver config and its current path all still
-/// agree.
+/// The pointer is fetched and its signature verified on EVERY tick: that is what "what does
+/// the publisher say this plane should be?" costs, and no validator can answer it without the
+/// signed document. What the fast path removes is everything a full run does with the answer
+/// -- the `nix store info` compatibility query, the health gate, boot-role reconciliation and
+/// the delta machinery -- none of which can have changed while this plane's verified entry,
+/// this machine's boot, its receiver config and its current path all still agree.
 fn observe_publication(
     cfg: &ReceiverConfig,
     env: &dyn Env,
+    hostname: &str,
     config_digest: Option<&str>,
     measured: &mut Measured,
 ) -> Result<Publication, Outcome> {
-    let previous = load_converged(cfg);
-    let reusable = match (&previous, config_digest) {
-        (Some(previous), Some(config)) => can_reuse_previous_check(cfg, env, previous, config),
-        _ => false,
-    };
-
     let body = env
         .fetcher()
         .get(&cfg.manifest.url)
@@ -1235,56 +1247,94 @@ fn observe_publication(
             stage: Stage::Manifest,
             detail: format!("fetching {}: {}", cfg.manifest.url, detail),
         })?;
-    let digest = crate::release::digest_id(body.as_bytes());
+    let target = manifest::verify_body(
+        env.fetcher(),
+        &cfg.manifest.url,
+        &body,
+        &cfg.manifest.public_key,
+        hostname,
+        &cfg.plane.name,
+    )
+    .map_err(|error| Outcome::Failed {
+        stage: Stage::Manifest,
+        detail: error.to_string(),
+    })?;
 
+    let entry_digest = plane_entry_digest(&target);
+    let previous = load_converged(cfg);
+    let reusable = match (&previous, config_digest) {
+        (Some(previous), Some(config)) => {
+            can_reuse_previous_check(cfg, env, previous, config, &target, &entry_digest)
+        }
+        _ => false,
+    };
     if reusable {
         if let Some(previous) = previous.as_ref() {
-            let same_bytes = previous
-                .verified
+            measured.deployment_set_id = target.deployment_set_id.clone();
+            measured.target = Some(target.store_path.clone());
+            measured.closure_digest = target
+                .artifact
                 .as_ref()
-                .is_some_and(|verified| verified.manifest_sha256 == digest);
-            if same_bytes {
-                measured.deployment_set_id = previous.deployment_set_id.clone();
-                measured.target = Some(previous.target.clone());
-                measured.closure_digest = previous
+                .map(|artifact| artifact.closure_digest.clone());
+            // The provenance (deployment-set id, source revision) is refreshed from THIS
+            // verified target even though nothing is activated: a newer publication naming
+            // the same closure is the newest true answer to "which commit am I running?".
+            // The record's `recordedAt` also keeps moving, for the liveness series and the
+            // metrics path unit.
+            let facts = ConvergedFacts::from_target(
+                &target,
+                config_digest,
+                &entry_digest,
+                &cfg.manifest.url,
+                env.boot_id().ok(),
+                // Reuse requires the record's boot role to be settled; the entry is unchanged,
+                // so it still is.
+                previous
                     .verified
                     .as_ref()
-                    .and_then(|verified| verified.closure_digest.clone());
-                // Refreshed so `nixdeploy_receiver_recorded_timestamp_seconds` keeps moving
-                // and the metrics path unit still fires after every run, exactly as it did
-                // when every run took the long road.
-                let facts = ConvergedFacts::from_record(previous);
-                record_converged(cfg, env, &facts, RetryNote::KeepForSameTarget);
-                return Ok(Publication::Unchanged {
-                    target: previous.target.clone(),
-                });
-            }
+                    .is_some_and(|verified| verified.boot_settled),
+            );
+            record_converged(cfg, env, &facts, RetryNote::KeepForSameTarget);
+            return Ok(Publication::Unchanged {
+                target: target.store_path,
+            });
         }
     }
 
-    Ok(Publication::Changed { body, digest })
+    Ok(Publication::Changed {
+        target: Box::new(target),
+    })
 }
 
 /// Whether the previous record may stand in for this run's verification.
 ///
 /// Every condition is a fact whose change could make the old check say something untrue about
-/// THIS run: a different origin, a different receiver policy, a different boot, an
-/// outstanding rejection or reimage debt (the last run did not end in an unqualified
-/// success), or a current path that has drifted from the recorded target. Any doubt answers
-/// "no", which costs one full run.
+/// THIS run: a different signed entry (target, boot roles, identity, backend or released unit
+/// globs), a different origin, a different receiver policy, a different boot, an outstanding
+/// rejection or reimage debt (the last run did not end in an unqualified success), or a
+/// current path that has drifted from the recorded target. Any doubt answers "no", which costs
+/// one full run.
 fn can_reuse_previous_check(
     cfg: &ReceiverConfig,
     env: &dyn Env,
     previous: &ConvergedState,
     config_digest: &str,
+    target: &manifest::Target,
+    entry_digest: &str,
 ) -> bool {
     let Some(verified) = previous.verified.as_ref() else {
         return false;
     };
-    if verified.manifest_url != cfg.manifest.url || verified.config_sha256 != config_digest {
+    if verified.manifest_url != cfg.manifest.url
+        || verified.config_sha256 != config_digest
+        || verified.plane_entry_sha256 != entry_digest
+    {
         return false;
     }
     if !verified.boot_settled {
+        return false;
+    }
+    if target.store_path != previous.target {
         return false;
     }
     match env.boot_id() {
@@ -1316,13 +1366,14 @@ fn converge(
     converge_following(cfg, env, measured, config_digest, true)
 }
 
-/// What one run learned about the publication pointer before deciding how much work is needed.
+/// What one run learned about the publication before deciding how much work is needed.
 enum Publication {
-    /// The fetched body is the same signed document this plane last verified successfully,
-    /// and nothing local that check depended on has changed. `target` is that record's target.
+    /// This plane's signed entry is unchanged and nothing local that check depended on has
+    /// changed. `target` is the exact current path the record already proved.
     Unchanged { target: String },
-    /// The body to run the full pipeline on, with the digest a success will record.
-    Changed { body: String, digest: String },
+    /// The verified target to run the full pipeline on (boxed: the enum travels in a
+    /// `Result` and every run pays for its size).
+    Changed { target: Box<manifest::Target> },
 }
 
 /// `converge`, once; `follow` says whether a pointer that moved during a retry's pause may start
@@ -1352,38 +1403,21 @@ fn converge_following(
 
     measured.host = Some(hostname.clone());
 
-    // One fetch of the publication pointer, always. It is compared by digest against the last
-    // successful check: identical bytes mean this machine was already proven to be on the
-    // signed target under the same receiver policy, in this boot, with a passing health gate
-    // and a reconciled boot role -- so none of that is repeated. Anything else (a new
-    // publication, a reboot, a changed config, a drift of the current path, an outstanding
-    // rejection or reimage debt) falls through to the full pipeline with the bytes already in
-    // hand.
-    let publication = match observe_publication(cfg, env, config_digest, measured) {
+    // The publication is read and verified on every tick. Its digest for this plane is then
+    // compared with the last successful check: an unchanged signed entry under the same
+    // receiver policy, in this boot, with a passing health gate and a reconciled boot role
+    // means none of that is repeated. Anything else (a changed entry, a reboot, a changed
+    // config, a drift of the current path, an outstanding rejection or reimage debt) falls
+    // through to the full pipeline with the verified target already in hand.
+    let publication = match observe_publication(cfg, env, &hostname, config_digest, measured) {
         Ok(publication) => publication,
         Err(outcome) => return outcome,
     };
-    let (body, digest) = match publication {
+    let target = match publication {
         Publication::Unchanged { target } => return Outcome::AlreadyCurrent { rev: target },
-        Publication::Changed { body, digest } => (body, digest),
+        Publication::Changed { target } => *target,
     };
-
-    let target = match manifest::verify_body(
-        env.fetcher(),
-        &cfg.manifest.url,
-        &body,
-        &cfg.manifest.public_key,
-        &hostname,
-        &cfg.plane.name,
-    ) {
-        Ok(t) => t,
-        Err(e) => {
-            return Outcome::Failed {
-                stage: Stage::Manifest,
-                detail: e.to_string(),
-            }
-        }
-    };
+    let entry_digest = plane_entry_digest(&target);
 
     measured.deployment_set_id = target.deployment_set_id.clone();
     measured.target = Some(target.store_path.clone());
@@ -1520,7 +1554,7 @@ fn converge_following(
         let facts = ConvergedFacts::from_target(
             &target,
             config_digest,
-            &digest,
+            &entry_digest,
             &cfg.manifest.url,
             env.boot_id().ok(),
             // The already-current path just ran (or has nothing to run) the boot actuator.
@@ -1625,7 +1659,7 @@ fn converge_following(
             let facts = ConvergedFacts::from_target(
                 &target,
                 config_digest,
-                &digest,
+                &entry_digest,
                 &cfg.manifest.url,
                 env.boot_id().ok(),
                 // This run deliberately deferred the boot actuator; the next tick must take
