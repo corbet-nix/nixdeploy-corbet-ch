@@ -338,6 +338,8 @@ failed to step (the JSON on stdout names them). Both are alerts; 1 wins when bot
 
 - A ring waits for *every* host of it. An offline host stalls the rollout until `abort`; there is
   no per-host skip. Leave a host out of its ring in the inventory before the request is built.
+  A host held by its own `holdWhile` guard is **pending**, not failed: the artifact has not been
+  judged, and the next event or reconnect asks the guard again.
 - Ring membership is per host. All planes of a host open together.
 - The gate trusts receivers' reports; a forged one can open a ring early (see above).
 - Freshness rests on exact-artifact matching, not timestamps. A report that is stale but names
