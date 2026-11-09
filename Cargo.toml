@@ -13,7 +13,7 @@ publish = false
 # executable and scraping its stdout -- which cannot inject a fake store, a fake substituter
 # or a fake clock, and so cannot test the assembly of the pipeline at all. That is precisely
 # the seam this crate needs covered: publish-then-receive as one round trip, and manifest ->
-# delta -> activation as one path (tests/pipeline_test.rs).
+# delta -> activation as one path (tests/it/pipeline_test.rs).
 [lib]
 name = "nixdeploy"
 path = "src/lib.rs"
