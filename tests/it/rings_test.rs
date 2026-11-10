@@ -1381,6 +1381,10 @@ impl Env for ReceiverEnv {
             store_version: "2.35.1".to_string(),
         })
     }
+    fn realize(&self, _cfg: &ReceiverConfig, _target: &str) -> Result<(), String> {
+        // The store of this world already holds every path (`EverythingPresent`).
+        Ok(())
+    }
     fn now_unix(&self) -> u64 {
         1_700_000_000
     }

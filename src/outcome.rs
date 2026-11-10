@@ -158,7 +158,8 @@ pub enum HeldReason {
 }
 
 /// Which stage of a run broke, for `Outcome::Failed`. Ordered roughly as a run proceeds
-/// through it: config, manifest, persistent rejection state, delta sizing, activation, the
+/// through it: config, manifest, persistent rejection state, delta sizing, realization of the
+/// target's closure (a fetch failure, never a pin), activation, the
 /// health gate (split into the two cases described in the module doc), boot reconciliation,
 /// then rollback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +193,18 @@ pub enum Stage {
     /// a `.narinfo` could not be fetched, or one failed to parse. See `delta.rs` -- a
     /// narinfo that fails to parse is always this, never treated as a zero-byte path.
     Delta,
+    /// The signed target's closure could not be made present in the local store: the
+    /// substituter was unreachable, a NAR transfer broke off or was truncated, or no
+    /// configured substituter has a path of it. The receiver realizes the exact target
+    /// BEFORE any hold check or actuator runs, so nothing was activated, nothing is
+    /// rolled back and the target is NOT pinned: a fetch failure says something about
+    /// the network or the cache, not about the closure, and it can be gone on the next
+    /// tick. Only a failed activation or a failed health gate pins a target
+    /// (`RejectedTarget`); a pin written for a transient fetch error would stop the
+    /// machine from ever receiving the target it could not download once (the Elitebook
+    /// on 2026-11-10: five truncated downloads of one NAR pinned a Home Manager target
+    /// for hours).
+    Realize,
     /// A refusal was routed to a reimage and the reimage could not be asked for: the
     /// configured command could not be spawned, it exited non-zero, the selected signed role
     /// has no artifact or image, or that role's actuator is not implemented.

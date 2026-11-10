@@ -124,6 +124,10 @@ struct TestEnv {
     /// Run at each pause: how a test changes the world while the receiver waits to retry.
     on_pause: RefCell<Option<Box<dyn Fn()>>>,
     boot_id: String,
+    /// Every target the receiver asked to realize (substitute) before it activated anything.
+    realize_calls: RefCell<Vec<String>>,
+    /// When set, `realize` fails with this detail: a truncated NAR or an unreachable cache.
+    realize_error: RefCell<Option<String>>,
 }
 
 impl Env for TestEnv {
@@ -153,6 +157,14 @@ impl Env for TestEnv {
             system: "x86_64-linux".to_string(),
             store_version: "2.35.1".to_string(),
         })
+    }
+
+    fn realize(&self, _cfg: &ReceiverConfig, target: &str) -> Result<(), String> {
+        self.realize_calls.borrow_mut().push(target.to_string());
+        match self.realize_error.borrow().as_ref() {
+            Some(detail) => Err(detail.clone()),
+            None => Ok(()),
+        }
     }
 
     fn now_unix(&self) -> u64 {
@@ -749,6 +761,8 @@ impl Fixture {
             pauses: RefCell::new(Vec::new()),
             on_pause: RefCell::new(None),
             boot_id: "test-boot".to_string(),
+            realize_calls: RefCell::new(Vec::new()),
+            realize_error: RefCell::new(None),
         }
     }
 
@@ -801,6 +815,116 @@ fn sh(body: &str) -> String {
 // ---------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------
+
+/// The Elitebook incident (2026-11-10): five truncated downloads of one NAR made the Home
+/// Manager actuator exit non-zero, which the receiver treated as a failed activation and pinned
+/// the target for good. A fetch failure is not a verdict on the closure: it must end the run
+/// before any actuator, leave no pin, and let the next tick fetch again.
+#[test]
+fn a_fetch_failure_is_retried_next_tick_and_never_pins_the_target() {
+    let fixture = Fixture::new("realize-fails", None);
+    let config = fixture.config(Some(10_000), None, false);
+    let env = fixture.env(None);
+    let pin = fixture
+        .dir
+        .join("receiver-state")
+        .join("rejected-target-nixos.json");
+    *env.realize_error.borrow_mut() =
+        Some("HTTP error 200 (curl error: Failure when receiving data from the peer)".to_string());
+
+    // Two ticks in a row hit the broken cache: both are fetch failures, neither is "rejected".
+    for tick in 1..=2 {
+        let outcome = nixdeploy::receive::run_with(&config, &env);
+        match &outcome {
+            Outcome::Failed {
+                stage: Stage::Realize,
+                detail,
+            } => {
+                assert!(
+                    detail.contains(NEW_PATH)
+                        && detail.contains("Failure when receiving data from the peer")
+                        && detail.contains("not pinned"),
+                    "tick {tick}: the outcome names the target, the cause and that nothing was pinned: {detail}"
+                );
+            }
+            other => {
+                panic!("tick {tick}: a fetch failure must be a Realize failure, got {other:?}")
+            }
+        }
+        assert!(outcome.is_error(), "a fetch failure is loud, not silent");
+        assert_eq!(
+            fixture.current_path(),
+            OLD_PATH,
+            "tick {tick}: no actuator may run when the closure could not be fetched"
+        );
+        assert!(
+            !pin.exists(),
+            "tick {tick}: a fetch failure must not write a rejection pin"
+        );
+    }
+    assert_eq!(
+        *env.realize_calls.borrow(),
+        vec![NEW_PATH.to_string(), NEW_PATH.to_string()],
+        "every tick asks to realize exactly the signed target"
+    );
+    assert!(
+        env.pauses.borrow().is_empty(),
+        "a fetch failure is not an activation: no rollback, no retry pause"
+    );
+
+    // The cache recovers: the very same target converges, no human clears anything.
+    *env.realize_error.borrow_mut() = None;
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    assert_eq!(
+        outcome,
+        Outcome::Converged {
+            from: OLD_PATH.to_string(),
+            to: NEW_PATH.to_string(),
+        },
+        "the next tick after the cache recovered must converge to the same target"
+    );
+    assert_eq!(fixture.current_path(), NEW_PATH);
+    assert!(!pin.exists());
+}
+
+/// The counterpart of the test above: realization succeeding does not weaken the pin. A
+/// target whose ACTIVATION fails is still rejected and pinned.
+#[test]
+fn a_failed_activation_after_a_successful_fetch_is_still_pinned() {
+    let fixture = Fixture::new("realize-ok-activate-fails", None);
+    let config = fixture.config(Some(10_000), None, false);
+    // Replace the activate command with one that always fails after the fetch step.
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config).expect("read config")).expect("parse config");
+    document["activation"]["activate"] = serde_json::Value::String(sh("exit 3"));
+    document["retryFailedActivation"] = serde_json::Value::Bool(false);
+    fs::write(&config, serde_json::to_vec(&document).unwrap()).expect("write config");
+    let env = fixture.env(None);
+
+    let outcome = nixdeploy::receive::run_with(&config, &env);
+    assert!(
+        matches!(
+            outcome,
+            Outcome::Failed {
+                stage: Stage::Activate,
+                ..
+            } | Outcome::Failed {
+                stage: Stage::Rollback,
+                ..
+            }
+        ),
+        "an actuator that ran and failed is an activation failure, got {outcome:?}"
+    );
+    assert_eq!(*env.realize_calls.borrow(), vec![NEW_PATH.to_string()]);
+    assert!(
+        fixture
+            .dir
+            .join("receiver-state")
+            .join("rejected-target-nixos.json")
+            .exists(),
+        "a failed activation still pins its target"
+    );
+}
 
 #[test]
 fn a_published_manifest_drives_a_real_convergence() {

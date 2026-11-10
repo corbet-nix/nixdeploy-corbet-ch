@@ -2261,6 +2261,7 @@ mod tests {
             Stage::Manifest,
             Stage::State,
             Stage::Delta,
+            Stage::Realize,
             Stage::HealthCheckUnavailable,
             Stage::BootReconcile,
         ] {

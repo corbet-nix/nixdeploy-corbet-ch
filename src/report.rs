@@ -227,6 +227,10 @@ pub fn stage_rejects_target(stage: Stage) -> bool {
         | Stage::Manifest
         | Stage::State
         | Stage::Delta
+        // The closure could not be fetched (cache or network): nothing ran, nothing was
+        // pinned, and the next tick tries again. It says nothing about the artifact, so it
+        // must not halt a rollout the way a rolled-back activation does.
+        | Stage::Realize
         | Stage::HealthCheckUnavailable
         | Stage::BootReconcile => false,
     }

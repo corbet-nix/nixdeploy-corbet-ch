@@ -352,6 +352,13 @@ pub trait Env {
     /// Runtime facts used only by schema-v4 artifact compatibility checks. Keeping this
     /// behind Env lets the full receiver test prove incompatibility stops before currentPath.
     fn compatibility_facts(&self, cfg: &ReceiverConfig) -> Result<CompatibilityFacts, String>;
+    /// Makes the exact signed `target` closure present in this machine's store by
+    /// substitution only (no evaluation, no build), BEFORE any hold check or actuator runs.
+    /// An error is a fetch failure: the caller ends the run as `Stage::Realize` without an
+    /// activation, a rollback or a rejection pin, because nothing about the machine changed
+    /// and the cache or the network may answer on the next tick. A path that is already
+    /// present must succeed without fetching.
+    fn realize(&self, cfg: &ReceiverConfig, target: &str) -> Result<(), String>;
     /// UNIX seconds, for the metrics timestamp. Injected so a test can pin it.
     fn now_unix(&self) -> u64;
     /// This machine's boot identity (`/proc/sys/kernel/random/boot_id`). The unchanged-
@@ -441,6 +448,10 @@ impl Env for RealEnv {
         })
     }
 
+    fn realize(&self, cfg: &ReceiverConfig, target: &str) -> Result<(), String> {
+        realize_with_nix_store(&cfg.nix_binary, target)
+    }
+
     fn now_unix(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -460,6 +471,51 @@ impl Env for RealEnv {
             .map(|id| id.trim().to_string())
             .map_err(|e| format!("reading /proc/sys/kernel/random/boot_id: {}", e))
     }
+}
+
+/// The `nix-store` that belongs to the configured `nix` client: the sibling in the same `bin`
+/// directory when the config pins a store path (every Nix-rendered config does), else a bare
+/// PATH lookup like the bare `nix` it came from.
+fn nix_store_binary(nix_binary: &str) -> String {
+    match Path::new(nix_binary).parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join("nix-store").display().to_string(),
+        _ => "nix-store".to_string(),
+    }
+}
+
+/// How much of a failed realization's stderr goes into the outcome: the tail is what names the
+/// failing path and the substituter, and a pathological log must not bloat a one-line JSON.
+const REALIZE_STDERR_TAIL: usize = 1200;
+
+/// `nix-store --realise <target>` with builders disabled, the same boundary the system-manager
+/// adapter draws: configured substituters may copy the prebuilt closure, but neither this
+/// machine nor a remote builder may build it. The target is an output path, never a derivation.
+/// Realizing an already-valid path is a no-op, so this costs nothing once the closure is there.
+fn realize_with_nix_store(nix_binary: &str, target: &str) -> Result<(), String> {
+    let nix_store = nix_store_binary(nix_binary);
+    let output = Command::new(&nix_store)
+        .args(["--option", "builders", "", "--option", "max-jobs", "0"])
+        .arg("--realise")
+        .arg(target)
+        .output()
+        .map_err(|e| format!("running {:?} --realise {}: {}", nix_store, target, e))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim();
+    let tail_start = stderr
+        .char_indices()
+        .map(|(i, _)| i)
+        .find(|&i| stderr.len() - i <= REALIZE_STDERR_TAIL)
+        .unwrap_or(0);
+    Err(format!(
+        "{:?} --realise {} exited {}: {}",
+        nix_store,
+        target,
+        output.status,
+        &stderr[tail_start..]
+    ))
 }
 
 fn local_system() -> String {
@@ -1651,6 +1707,26 @@ fn converge_following(
         return route_over_ceiling(cfg, env, measured, &target, computed.bytes, ceiling);
     }
 
+    // Fetch the exact signed closure now, once the ceiling has allowed it and before anything
+    // that reads or runs it (the preflight's dry-activate) or changes the machine (the
+    // actuator). Without this step the actuator's own `nix-env --set` / `nix-store --realise`
+    // did the substitution, so a truncated NAR or an unreachable cache made the actuator exit
+    // non-zero and the receiver treated a network error as a failed activation: it pinned the
+    // target and then refused it on every later tick (Elitebook, 2026-11-10). A failure here
+    // changed nothing on the machine, so there is nothing to roll back and nothing to pin;
+    // the next tick simply tries again.
+    if let Err(detail) = env.realize(cfg, &target.store_path) {
+        return Outcome::Failed {
+            stage: Stage::Realize,
+            detail: format!(
+                "could not make the signed target {:?} present in the local store: {}; nothing \
+                 was activated or rolled back and the target is not pinned, so the next run \
+                 fetches it again",
+                target.store_path, detail
+            ),
+        };
+    }
+
     // After the ceiling decision and before any actuator: a hold must leave the machine
     // untouched, so there is nothing to roll back and nothing to pin. The target is
     // deliberately re-evaluated on the next run (see `hold.rs` and `Outcome::Held`).
@@ -2430,6 +2506,107 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err, "No such file or directory");
+    }
+
+    #[test]
+    fn the_nix_store_comes_from_the_same_bin_directory_as_the_configured_nix() {
+        assert_eq!(
+            nix_store_binary("/nix/store/aaaa-nix-2.34.8/bin/nix"),
+            "/nix/store/aaaa-nix-2.34.8/bin/nix-store"
+        );
+        // A bare name stays a PATH lookup, exactly like the bare `nix` it came from.
+        assert_eq!(nix_store_binary("nix"), "nix-store");
+    }
+
+    /// A throwaway `bin/` with a fake `nix-store` that records its arguments and exits as told.
+    /// `@DIR@` in the script is replaced by that directory.
+    fn fake_nix_bin(tag: &str, script: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("nixdeploy-realize-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create fake nix bin");
+        let nix_store = dir.join("nix-store");
+        fs::write(
+            &nix_store,
+            script.replace("@DIR@", &dir.display().to_string()),
+        )
+        .expect("write fake nix-store");
+        fs::set_permissions(&nix_store, fs::Permissions::from_mode(0o755)).expect("chmod");
+        (dir.join("nix"), dir)
+    }
+
+    /// Generated executables can race a concurrent fork into `ETXTBSY` (see the pipeline tests);
+    /// retry only that one spawn error, never a real failure.
+    fn realize_retrying_busy(nix: &Path, target: &str) -> Result<(), String> {
+        let mut last = Ok(());
+        for _ in 0..20 {
+            last = realize_with_nix_store(&nix.display().to_string(), target);
+            match &last {
+                Err(e) if e.contains("Text file busy") => {
+                    std::thread::sleep(Duration::from_millis(50))
+                }
+                _ => break,
+            }
+        }
+        last
+    }
+
+    #[test]
+    fn realizing_runs_the_sibling_nix_store_with_builders_off_and_the_exact_target() {
+        let target = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-home-manager-generation";
+        let (nix, dir) = fake_nix_bin(
+            "ok",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > @DIR@/args\nexit 0\n",
+        );
+        let outcome = realize_retrying_busy(&nix, target);
+        let args = fs::read_to_string(dir.join("args")).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(outcome, Ok(()), "a zero exit is a realized closure");
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            vec![
+                "--option",
+                "builders",
+                "",
+                "--option",
+                "max-jobs",
+                "0",
+                "--realise",
+                target
+            ],
+            "substitution only: no builders, an output path, never an expression"
+        );
+    }
+
+    #[test]
+    fn a_failed_realization_reports_the_tail_of_what_nix_said() {
+        let target = "/nix/store/cccccccccccccccccccccccccccccccc-cbar-0.1.0";
+        let (nix, dir) = fake_nix_bin(
+            "fail",
+            "#!/bin/sh\n\
+             echo 'copying path from http://cache.example:30080/fleet...' >&2\n\
+             echo 'error: unable to download: HTTP error 200 (curl error: Failure when receiving data from the peer)' >&2\n\
+             exit 1\n",
+        );
+        let outcome = realize_retrying_busy(&nix, target);
+        let _ = fs::remove_dir_all(&dir);
+        let error = outcome.expect_err("a non-zero exit is a failed realization");
+        assert!(error.contains(target), "names the target: {error}");
+        assert!(
+            error.contains("Failure when receiving data from the peer"),
+            "carries nix's own stderr: {error}"
+        );
+    }
+
+    #[test]
+    fn a_missing_nix_store_is_a_failed_realization_not_a_silent_success() {
+        let error = realize_with_nix_store(
+            "/nonexistent-nixdeploy-test/bin/nix",
+            "/nix/store/dddddddddddddddddddddddddddddddd-x",
+        )
+        .expect_err("a nix-store that cannot start cannot have realized anything");
+        assert!(error.contains("nix-store"), "{error}");
     }
 
     #[test]

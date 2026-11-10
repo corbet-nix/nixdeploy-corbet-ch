@@ -96,7 +96,10 @@ itself managed by this repo.
 Removing the controller does not remove scheduling and retry as concerns —
 it distributes them. Each receiver schedules its own check (`receiver.interval`,
 [modules/default.nix](../modules/default.nix)), retries on its own next tick
-with no coordination required. Ordinary transient failures rerun the same convergence path.
+with no coordination required. Ordinary transient failures rerun the same convergence path;
+a failure to fetch the signed closure (an unreachable cache, a truncated NAR) is the plainest
+case and gets its own stage, `Realize`, before the actuator ever runs: it leaves the machine
+untouched and writes no pin, so it can never turn a network error into a rejected target.
 There is one deliberate exception: after a candidate actually activates, fails a health gate,
 and successfully rolls back, repeating the same activation is no longer a retry — it is a
 known poison loop. The receiver persists that immutable store path beneath its declared

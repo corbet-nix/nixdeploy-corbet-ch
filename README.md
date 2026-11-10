@@ -201,6 +201,15 @@ Nix store path is immutable, publishing a new store path is the normal recovery;
 healthy convergence clears the stale pin. Removing the pin earlier is an explicit operator
 override to retry the exact same closure.
 
+A fetch failure never pins. After the ceiling decision and before any hold check or actuator,
+the receiver substitutes the exact signed closure itself (`nix-store --realise <target>` from
+the configured Nix's own `bin`, builders disabled). If the cache is unreachable or a NAR
+transfer breaks off, the run ends with `Failed { stage: realize }`: nothing was activated,
+nothing is rolled back, and no pin is written, so the next tick simply fetches again. Only an
+activation that ran and failed, or a failed health gate, rejects a target. (Before this step the
+actuator's own profile registration did the substitution, and a truncated download made the
+actuator exit non-zero: the receiver then pinned a perfectly good target on a network error.)
+
 An over-ceiling refusal is recorded first as
 `reimage-owed-<plane>.json`, also mode `0600`. That marker survives later failed timer runs
 and keeps `nixdeploy_reimage_owed` asserted until a later receiver run actually reports
