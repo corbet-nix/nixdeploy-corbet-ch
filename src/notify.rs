@@ -401,8 +401,30 @@ mod tests {
         }
     }
 
+    /// Reads blocks until one carries the `expected` line, and returns it. The stream interleaves
+    /// event blocks with `: keepalive` heartbeats, and a rewrite of the watched file is not
+    /// atomic, so "the next block after the write" is whichever of those the scheduler delivers
+    /// first: on a loaded machine (six CI slots building at once) a heartbeat or a torn read
+    /// arrived before the new head and `two_subscribers_both_receive_every_change` failed 11
+    /// times in 400 contended runs. Waiting for the awaited event is the contract the tests mean.
+    fn read_until(reader: &mut BufReader<TcpStream>, expected: &str) -> Vec<String> {
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            let block = read_block(reader);
+            if block.iter().any(|l| l == expected) {
+                return block;
+            }
+            seen.push(block);
+        }
+        panic!("no block carried {:?}; saw {:?}", expected, seen);
+    }
+
     fn connect(addr: std::net::SocketAddr, path: &str) -> BufReader<TcpStream> {
         let mut stream = TcpStream::connect(addr).expect("connect");
+        // A missing event is a failed test, not a hung one (the clone below shares the socket).
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("read timeout");
         stream
             .write_all(format!("GET {} HTTP/1.1\r\nHost: t\r\n\r\n", path).as_bytes())
             .expect("write request");
@@ -445,13 +467,8 @@ mod tests {
         );
 
         fs::write(dir.join("stable.json"), b"{\"second\":true}\n").expect("rewrite channel");
-        let block = read_block(&mut reader);
+        let block = read_until(&mut reader, "data: {\"second\":true}");
         assert_eq!(block[0], "event: head");
-        assert!(
-            block.iter().any(|l| l == "data: {\"second\":true}"),
-            "{:?}",
-            block
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -476,8 +493,8 @@ mod tests {
         assert!(read_block(&mut two).iter().any(|l| l == "data: {\"a\":1}"));
 
         fs::write(dir.join("stable.json"), b"{\"b\":2}\n").expect("rewrite channel");
-        assert!(read_block(&mut one).iter().any(|l| l == "data: {\"b\":2}"));
-        assert!(read_block(&mut two).iter().any(|l| l == "data: {\"b\":2}"));
+        read_until(&mut one, "data: {\"b\":2}");
+        read_until(&mut two, "data: {\"b\":2}");
         let _ = fs::remove_dir_all(&dir);
     }
 
