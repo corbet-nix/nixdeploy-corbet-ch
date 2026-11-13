@@ -12,12 +12,16 @@
 //! `compute` and its two dependencies (`LocalStore`, `NarinfoSource`) are split into traits
 //! so the closure-walk and byte-summing logic can be unit-tested against fakes, entirely
 //! offline, without a real Nix store or network access -- the real implementations
-//! (`NixStore`, `HttpNarinfoSource`) are thin and untested-by-design; the arithmetic and
-//! walk order are what actually needs to be right.
+//! (`NixStore`, `HttpNarinfoSource`) are thin; the arithmetic and walk order are what
+//! actually needs to be right. The one thing in `HttpNarinfoSource` that is not thin is how
+//! a configured substituter becomes a narinfo URL (`narinfo_url`): that is tested directly,
+//! and end to end against a loopback HTTP server.
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::process::Command;
+
+use url::Url;
 
 use crate::manifest::FETCH_TIMEOUT;
 
@@ -221,9 +225,19 @@ impl NarinfoSource for HttpNarinfoSource {
             )
         })?;
 
-        let mut last_error: Option<String> = None;
+        // Every substituter's failure is kept, not only the last one's: the detail is what an
+        // operator reads in the journal, and when the error text named only the final
+        // substituter (cache.nixos.org, which never has a fleet path) the real cause -- the
+        // first substituter's URL being malformed -- was invisible for days.
+        let mut errors: Vec<String> = Vec::new();
         for base in &self.substituters {
-            let url = format!("{}/{}.narinfo", base.trim_end_matches('/'), hash);
+            let url = match narinfo_url(base, hash) {
+                Ok(url) => url,
+                Err(detail) => {
+                    errors.push(format!("{}: {}", base, detail));
+                    continue;
+                }
+            };
             match ureq::get(&url).timeout(FETCH_TIMEOUT).call() {
                 Ok(response) => {
                     let body = response
@@ -233,18 +247,54 @@ impl NarinfoSource for HttpNarinfoSource {
                         DeltaError::NarinfoParse(store_path.to_string(), detail)
                     });
                 }
+                Err(ureq::Error::Status(code, _)) => {
+                    errors.push(format!("{}: status code {}", url, code));
+                }
                 Err(e) => {
-                    last_error = Some(format!("{}: {}", url, e));
-                    continue;
+                    errors.push(format!("{}: {}", url, e));
                 }
             }
         }
 
         Err(DeltaError::NarinfoFetch(
             store_path.to_string(),
-            last_error.unwrap_or_else(|| "no substituters configured".to_string()),
+            if errors.is_empty() {
+                "no substituters configured".to_string()
+            } else {
+                errors.join("; ")
+            },
         ))
     }
+}
+
+/// The URL of `<hash>.narinfo` under the substituter `base`.
+///
+/// A substituter in `nix.conf` is a Nix store URL, not a bare directory: Nix itself reads
+/// its query parameters (`?priority=20`, `?trusted=1`, `?compression=zstd`, ...) as store
+/// settings, and the fleet's mirrored hosts list `https://nix.cache.corbet.ch/fleet?priority=20`
+/// first (`lib/nix-cache-endpoints.nix`). Appending `/<hash>.narinfo` to that string verbatim
+/// asks for `.../fleet?priority=20/<hash>.narinfo` -- a path no cache serves -- so every
+/// narinfo fetch 404ed and a receiver whose closure was not already local could never size
+/// its delta, and therefore never converge. The base is parsed as a URL instead: its query and
+/// fragment are Nix's own settings and are dropped, the path is kept (trailing slashes
+/// trimmed), and the narinfo name is appended to the path.
+///
+/// Only `http` and `https` are fetched here. The other store URL kinds Nix accepts
+/// (`daemon`, `file://`, `s3://`, `ssh://`, ...) cannot be reached over HTTP; they are
+/// reported as such instead of being sent to the HTTP client to fail with an unrelated error.
+fn narinfo_url(base: &str, hash: &str) -> Result<String, String> {
+    let mut url = Url::parse(base).map_err(|e| format!("not a URL ({})", e))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "scheme {:?} is not fetched over HTTP, only http and https substituters are asked for a narinfo",
+            url.scheme()
+        ));
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    let path = format!("{}/{}.narinfo", url.path().trim_end_matches('/'), hash);
+    url.set_path(&path);
+    Ok(url.into())
 }
 
 /// Extracts the 32-character nix-base32 hash prefix a narinfo is named after, e.g.
@@ -474,6 +524,187 @@ mod tests {
             "error: file '/etc/nix/extra.conf' does not exist"
         )
         .is_err());
+    }
+
+    const HASH: &str = "abcdefghijklmnopqrstuvwxyz012345";
+
+    #[test]
+    fn narinfo_url_drops_the_nix_query_of_the_substituter() {
+        // The exact string a mirrored host lists first (lib/nix-cache-endpoints.nix).
+        assert_eq!(
+            narinfo_url("https://nix.cache.corbet.ch/fleet?priority=20", HASH).unwrap(),
+            format!("https://nix.cache.corbet.ch/fleet/{HASH}.narinfo")
+        );
+        assert_eq!(
+            narinfo_url(
+                "https://c.example/fleet?priority=20&trusted=1&compression=zstd",
+                HASH
+            )
+            .unwrap(),
+            format!("https://c.example/fleet/{HASH}.narinfo")
+        );
+        // A query on a trailing-slash base, and a fragment, go the same way.
+        assert_eq!(
+            narinfo_url("https://c.example/fleet/?priority=20#frag", HASH).unwrap(),
+            format!("https://c.example/fleet/{HASH}.narinfo")
+        );
+    }
+
+    #[test]
+    fn narinfo_url_keeps_plain_and_trailing_slash_bases_as_before() {
+        assert_eq!(
+            narinfo_url("https://c.example/fleet", HASH).unwrap(),
+            format!("https://c.example/fleet/{HASH}.narinfo")
+        );
+        assert_eq!(
+            narinfo_url("https://c.example/fleet/", HASH).unwrap(),
+            format!("https://c.example/fleet/{HASH}.narinfo")
+        );
+        assert_eq!(
+            narinfo_url("https://c.example/fleet//", HASH).unwrap(),
+            format!("https://c.example/fleet/{HASH}.narinfo")
+        );
+        // The bare host, with and without the root slash (cache.nixos.org is listed both ways
+        // on the fleet's hosts).
+        for base in ["https://cache.nixos.org", "https://cache.nixos.org/"] {
+            assert_eq!(
+                narinfo_url(base, HASH).unwrap(),
+                format!("https://cache.nixos.org/{HASH}.narinfo"),
+                "{base}"
+            );
+        }
+        // A nested path and a port survive untouched.
+        assert_eq!(
+            narinfo_url("http://10.0.0.1:8080/a/b", HASH).unwrap(),
+            format!("http://10.0.0.1:8080/a/b/{HASH}.narinfo")
+        );
+    }
+
+    #[test]
+    fn narinfo_url_refuses_what_is_not_an_http_substituter() {
+        for base in [
+            "daemon",
+            "",
+            "file:///var/cache/nix",
+            "s3://bucket?region=eu",
+            "ssh-ng://root@host",
+            "not a url",
+        ] {
+            assert!(narinfo_url(base, HASH).is_err(), "{base:?}");
+        }
+    }
+
+    /// Serves `GET /<path>` with `body` for exactly one path and 404 for everything else, for
+    /// `connections` connections, recording each request target. Std-only on purpose: the
+    /// point is the bytes the real HTTP client sends, not a fake of the client.
+    fn serve_one_narinfo(
+        connections: usize,
+        path: String,
+        body: String,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for _ in 0..connections {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request_line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                if reader.read_line(&mut request_line).is_err() {
+                    continue;
+                }
+                // Drain the headers so the client sees a clean exchange.
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if line == "\r\n" => break,
+                        Ok(_) => {}
+                    }
+                }
+                let target = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                record.lock().expect("lock").push(target.clone());
+                let response = if target == path {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (addr, seen)
+    }
+
+    #[test]
+    fn a_substituter_with_a_priority_query_is_asked_for_the_clean_narinfo_path() {
+        let target = format!("/nix/store/{HASH}-nixos-system-host");
+        let (addr, seen) = serve_one_narinfo(
+            1,
+            format!("/fleet/{HASH}.narinfo"),
+            "StorePath: x\nNarSize: 4242\nReferences: \n".to_string(),
+        );
+        let source = HttpNarinfoSource {
+            substituters: vec![format!("http://{addr}/fleet?priority=20")],
+            store_dir: DEFAULT_STORE_DIR.to_string(),
+        };
+        let info = source
+            .fetch(&target)
+            .expect("fetch through the query-carrying substituter");
+        assert_eq!(info.nar_size, 4242);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [format!("/fleet/{HASH}.narinfo")]
+        );
+    }
+
+    #[test]
+    fn a_failed_fetch_names_every_substituter_not_only_the_last() {
+        let target = format!("/nix/store/{HASH}-nixos-system-host");
+        // Nothing is served at the asked path: both answer 404.
+        let (first, _) = serve_one_narinfo(1, "/nothing".to_string(), String::new());
+        let (second, _) = serve_one_narinfo(1, "/nothing".to_string(), String::new());
+        let source = HttpNarinfoSource {
+            substituters: vec![
+                format!("http://{first}/fleet?priority=20"),
+                "daemon".to_string(),
+                format!("http://{second}"),
+            ],
+            store_dir: DEFAULT_STORE_DIR.to_string(),
+        };
+        let err = source.fetch(&target).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!(
+                "http://{first}/fleet/{HASH}.narinfo: status code 404"
+            )),
+            "{err}"
+        );
+        assert!(err.contains("daemon: not a URL"), "{err}");
+        assert!(
+            err.contains(&format!("http://{second}/{HASH}.narinfo: status code 404")),
+            "{err}"
+        );
+        assert!(
+            !err.contains("priority=20"),
+            "the Nix query must not reach the request: {err}"
+        );
     }
 
     #[test]

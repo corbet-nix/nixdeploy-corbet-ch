@@ -49,6 +49,12 @@ sha2 = "0.10"
 # receiver that runs once per tick and does nothing concurrently.
 ureq = { version = "2", features = ["tls"] }
 
+# URL parsing for the substituter bases (delta.rs `narinfo_url`): a nix.conf substituter is a
+# Nix store URL that can carry Nix's own query settings (`?priority=20`), which must not end up
+# inside the narinfo request path. Already in the build as ureq's own URL parser, so this adds
+# no new crate to compile or to trust.
+url = "2"
+
 # gethostname(2) (receive.rs): the manifest is one combined document keyed by hostname (see
 # lib/manifest.nix), so the receiver needs its own hostname to find its entry in it. Reused
 # from nixnet's own dependency list rather than shelling out to a `hostname` command or a

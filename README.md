@@ -361,6 +361,12 @@ cannot do this correctly — it would have to model each machine's store from a
 record kept somewhere else, and that record is wrong precisely when it matters
 (after an unclean run, a garbage collection, or a restore).
 
+The receiver asks the substituters of the machine's own Nix configuration, in order,
+and reads each as a Nix store URL: only `http` and `https` ones are asked, and the
+query Nix itself reads (`?priority=20`, `?trusted=1`) and any fragment are dropped
+before `/<hash>.narinfo` is appended to the path. A failed size check names every
+substituter it tried and why each one failed.
+
 When the change is over the ceiling, the receiver **refuses, loudly, with the
 numbers**, and stops there. Refusing is a first-class outcome, not an error. If —
 and only if — its config names a `primary` reimage command and the signed NixOS boot
