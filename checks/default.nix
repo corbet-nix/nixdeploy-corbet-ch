@@ -65,9 +65,17 @@ in
           touch $out
         '';
 
-  tolerate-failed-units = import ./tolerate-failed-units.nix { inherit pkgs; };
+  tolerate-failed-units =
+    if pkgs.stdenv.hostPlatform.isLinux then
+      import ./tolerate-failed-units.nix { inherit pkgs; }
+    else
+      pkgs.runCommand "nixdeploy-tolerate-failed-units-linux-only" { } "touch $out";
 
-  user-managers = import ./user-managers.nix { inherit pkgs; };
+  user-managers =
+    if pkgs.stdenv.hostPlatform.isLinux then
+      import ./user-managers.nix { inherit pkgs; }
+    else
+      pkgs.runCommand "nixdeploy-user-managers-linux-only" { } "touch $out";
 
   home-manager-foreign-nix-path = import ./home-manager-foreign-nix-path.nix {
     inherit pkgs lib nixdeployModule backendAdapters;
