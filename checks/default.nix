@@ -42,7 +42,10 @@ let
 in
 {
   eval-tests =
-    if duplicated != [ ]
+    if !pkgs.stdenv.hostPlatform.isLinux then
+      # The module tests evaluate NixOS (systemd) configurations: Linux only.
+      pkgs.runCommand "nixdeploy-eval-tests-linux-only" { } "touch $out"
+    else if duplicated != [ ]
     then
       throw ''
         nixdeploy eval-tests: duplicate check names, which means two checks are asserting
