@@ -96,6 +96,9 @@ pub struct ReceiverConfig {
     #[serde(default)]
     pub hold_while: Option<String>,
     pub activation: activate::ActivationAdapter,
+    /// This generation's own health gate. A run never judges a closure by it: every closure is
+    /// judged by the gate it ships (`resolve_shipped_gate`), which for the generation that
+    /// rendered this file is this same list.
     #[serde(default)]
     pub health_gate: Vec<String>,
     /// Whether a failed activation is retried once (`activate_with_retry`) before its target is
@@ -359,6 +362,11 @@ pub trait Env {
     /// and the cache or the network may answer on the next tick. A path that is already
     /// present must succeed without fetching.
     fn realize(&self, cfg: &ReceiverConfig, target: &str) -> Result<(), String>;
+    /// The receiver config the closure `target` carries for itself, at its backend's fixed
+    /// place (`shipped_config_path`): `Ok(None)` when the closure carries no such file, an
+    /// error when the file exists but cannot be read. Asked only of a closure that is present
+    /// (realized or already current); `resolve_shipped_gate` interprets the text.
+    fn shipped_config(&self, cfg: &ReceiverConfig, target: &str) -> Result<Option<String>, String>;
     /// UNIX seconds, for the metrics timestamp. Injected so a test can pin it.
     fn now_unix(&self) -> u64;
     /// This machine's boot identity (`/proc/sys/kernel/random/boot_id`). The unchanged-
@@ -452,6 +460,10 @@ impl Env for RealEnv {
         realize_with_nix_store(&cfg.nix_binary, target)
     }
 
+    fn shipped_config(&self, cfg: &ReceiverConfig, target: &str) -> Result<Option<String>, String> {
+        read_shipped_config(cfg.plane.backend, target)
+    }
+
     fn now_unix(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -516,6 +528,93 @@ fn realize_with_nix_store(nix_binary: &str, target: &str) -> Result<(), String> 
         output.status,
         &stderr[tail_start..]
     ))
+}
+
+/// Where a closure of `backend` carries its own rendered receiver config, relative to the
+/// closure's store path. The backend adapters in `modules/adapters/` put it there and
+/// `checks/emission.nix` holds each of them to this exact place. Three backends own a builder
+/// hook that writes into the closure's top directory (NixOS and nix-darwin
+/// `system.systemBuilderCommands`, Home Manager `home.extraBuilderCommands`); system-manager's
+/// top level is a fixed link farm whose only open directory is `bin/` (`build.scripts`).
+pub fn shipped_config_path(backend: Backend) -> &'static str {
+    match backend {
+        Backend::SystemManager => "bin/nixdeploy-receiver.json",
+        Backend::Nixos | Backend::HomeManager | Backend::NixDarwin => "nixdeploy-receiver.json",
+    }
+}
+
+fn read_shipped_config(backend: Backend, target: &str) -> Result<Option<String>, String> {
+    let path = Path::new(target).join(shipped_config_path(backend));
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("reading {}: {}", path.display(), e)),
+    }
+}
+
+/// The health gate the closure `target` ships for this plane: the `healthGate` of its own
+/// rendered receiver config, never this process's. The process running now was started by the
+/// PREVIOUS generation's unit with that generation's config; judging a new closure by that
+/// gate rejects every target that removes or renames a gated service (the e2-micro on
+/// 2026-11-15: a target removing cal.com failed the old gate's cal.com probes, rolled back and
+/// stayed pinned). The gate's commands are store paths inside the target's own closure, so
+/// they are present once the target is realized and mean the same thing before and after the
+/// switch.
+///
+/// Fails closed: a closure without the file, a file that does not parse, one without a
+/// `healthGate` key or one written for another plane is an error, never an empty gate. An
+/// explicitly empty `healthGate` is a declared gate and passes vacuously, as it always has.
+fn resolve_shipped_gate(
+    cfg: &ReceiverConfig,
+    env: &dyn Env,
+    target: &str,
+) -> Result<Vec<String>, String> {
+    let shipped = env.shipped_config(cfg, target)?;
+    shipped_gate(cfg, target, shipped)
+}
+
+/// `resolve_shipped_gate` once the file has been read (`None`: the closure carries none).
+fn shipped_gate(
+    cfg: &ReceiverConfig,
+    target: &str,
+    shipped: Option<String>,
+) -> Result<Vec<String>, String> {
+    // Only what judging needs. Everything else in the target's config is the target's own
+    // business and may legitimately be newer than this binary.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Shipped {
+        plane: ReceiverPlane,
+        health_gate: Vec<String>,
+    }
+
+    let place = shipped_config_path(cfg.plane.backend);
+    let text =
+        shipped.ok_or_else(|| format!("{:?} carries no receiver config at {}", target, place))?;
+    let shipped: Shipped = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "the receiver config {:?} carries at {} does not state its plane and health gate: {}",
+            target, place, e
+        )
+    })?;
+    if shipped.plane.name != cfg.plane.name
+        || shipped.plane.backend != cfg.plane.backend
+        || shipped.plane.identity != cfg.plane.identity
+    {
+        return Err(format!(
+            "the receiver config {:?} carries at {} is for plane {:?} (backend {}, identity {:?}), \
+             not this receiver's plane {:?} (backend {}, identity {:?})",
+            target,
+            place,
+            shipped.plane.name,
+            shipped.plane.backend,
+            shipped.plane.identity,
+            cfg.plane.name,
+            cfg.plane.backend,
+            cfg.plane.identity
+        ));
+    }
+    Ok(shipped.health_gate)
 }
 
 fn local_system() -> String {
@@ -1626,7 +1725,24 @@ fn converge_following(
     }
 
     if current == target.store_path {
-        match activate::run_health_gate(&cfg.health_gate) {
+        // The active closure is judged by its own gate as well, not by the config this process
+        // was started with: a long-lived watcher keeps the config of the generation that
+        // started it across the switches it performs. A gate that cannot be resolved is a
+        // probe that cannot run, and leaves the active closure unverified.
+        let gate = match resolve_shipped_gate(cfg, env, &current) {
+            Ok(gate) => gate,
+            Err(detail) => {
+                return Outcome::Failed {
+                    stage: Stage::HealthCheckUnavailable,
+                    detail: format!(
+                        "the health gate of already-current closure {:?} cannot be resolved: {}; \
+                         no activation occurred in this run",
+                        current, detail
+                    ),
+                }
+            }
+        };
+        match activate::run_health_gate(&gate) {
             activate::HealthGateOutcome::Passed => {}
             activate::HealthGateOutcome::Unavailable { command, detail } => {
                 return Outcome::Failed {
@@ -1727,6 +1843,26 @@ fn converge_following(
         };
     }
 
+    // The target is judged by the gate it ships, resolved now -- with its closure present and
+    // before anything changes the machine -- so a target that cannot be judged is refused
+    // untouched. Not pinned, like every other compatibility refusal: the answer is a fixed
+    // property of the immutable target, costs one file read per tick, and a read error that
+    // was transient must not condemn the target for good.
+    let target_gate = match resolve_shipped_gate(cfg, env, &target.store_path) {
+        Ok(gate) => gate,
+        Err(detail) => {
+            return Outcome::Failed {
+                stage: Stage::Compatibility,
+                detail: format!(
+                    "target {:?} cannot be judged by its own health gate: {}; nothing was \
+                     activated and the target is not pinned. Publish a target whose closure \
+                     carries its receiver config",
+                    target.store_path, detail
+                ),
+            }
+        }
+    };
+
     // After the ceiling decision and before any actuator: a hold must leave the machine
     // untouched, so there is nothing to roll back and nothing to pin. The target is
     // deliberately re-evaluated on the next run (see `hold.rs` and `Outcome::Held`).
@@ -1767,7 +1903,7 @@ fn converge_following(
         }
     };
 
-    match activate::run_health_gate(&cfg.health_gate) {
+    match activate::run_health_gate(&target_gate) {
         activate::HealthGateOutcome::Passed => {
             if rejected.is_some() {
                 if let Err(detail) = clear_rejected_target(cfg) {
@@ -2268,6 +2404,103 @@ mod tests {
         assert_eq!(reconcile.command, "/nix/store/xxx-reconcile/bin/reconcile");
         assert_eq!(reconcile.role, BootRole::Nixrescue);
         assert!(cfg.metrics.is_enabled());
+    }
+
+    fn plane_config(plane: &str, identity: Option<&str>) -> ReceiverConfig {
+        let mut json = serde_json::json!({
+            "manifest": { "url": "https://example.org/manifest.json", "publicKey": "k:AAAA" },
+            "plane": { "name": plane, "backend": plane },
+            "activation": { "activate": "a", "currentPath": "c" },
+            "healthGate": ["/nix/store/xxx-running/bin/old-gate"]
+        });
+        if let Some(identity) = identity {
+            json["plane"]["identity"] = identity.into();
+        }
+        serde_json::from_value(json).expect("parse plane config")
+    }
+
+    const TARGET: &str = "/nix/store/yyy-target";
+
+    #[test]
+    fn a_target_is_judged_by_the_gate_it_ships_not_by_the_running_one() {
+        let cfg = plane_config("nixos", None);
+        let shipped = r#"{
+            "manifest": { "url": "https://example.org/manifest.json", "publicKey": "k:AAAA" },
+            "plane": { "name": "nixos", "backend": "nixos" },
+            "activation": { "activate": "a2", "currentPath": "c2" },
+            "healthGate": ["/nix/store/yyy-target-gate/bin/new-gate"],
+            "aFieldThisBinaryHasNeverHeardOf": true
+        }"#;
+        assert_eq!(
+            shipped_gate(&cfg, TARGET, Some(shipped.to_string())),
+            Ok(vec!["/nix/store/yyy-target-gate/bin/new-gate".to_string()])
+        );
+        // A declared empty gate is a gate: it passes vacuously, as an empty running gate did.
+        let empty = r#"{ "plane": { "name": "nixos", "backend": "nixos" }, "healthGate": [] }"#;
+        assert_eq!(
+            shipped_gate(&cfg, TARGET, Some(empty.to_string())),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn a_target_that_cannot_be_judged_fails_closed() {
+        let cfg = plane_config("nixos", None);
+        let absent = shipped_gate(&cfg, TARGET, None).expect_err("no file is no gate");
+        assert!(
+            absent.contains("carries no receiver config at nixdeploy-receiver.json"),
+            "{absent}"
+        );
+
+        let no_gate = r#"{ "plane": { "name": "nixos", "backend": "nixos" } }"#;
+        let error = shipped_gate(&cfg, TARGET, Some(no_gate.to_string()))
+            .expect_err("a config without healthGate is not an empty gate");
+        assert!(error.contains("healthGate"), "{error}");
+
+        let garbage =
+            shipped_gate(&cfg, TARGET, Some("not json".to_string())).expect_err("unparseable");
+        assert!(
+            garbage.contains("does not state its plane and health gate"),
+            "{garbage}"
+        );
+
+        let other_plane = r#"{ "plane": { "name": "home-manager", "backend": "home-manager", "identity": "alice" }, "healthGate": [] }"#;
+        let error = shipped_gate(&cfg, TARGET, Some(other_plane.to_string()))
+            .expect_err("another plane's gate");
+        assert!(error.contains("not this receiver's plane"), "{error}");
+
+        let home = plane_config("home-manager", Some("alice"));
+        let other_user = r#"{ "plane": { "name": "home-manager", "backend": "home-manager", "identity": "bob" }, "healthGate": [] }"#;
+        let error = shipped_gate(&home, TARGET, Some(other_user.to_string()))
+            .expect_err("another identity's gate");
+        assert!(error.contains("not this receiver's plane"), "{error}");
+    }
+
+    #[test]
+    fn the_shipped_config_is_read_from_the_backends_fixed_place_in_the_closure() {
+        let target =
+            std::env::temp_dir().join(format!("nixdeploy-shipped-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&target);
+        std::fs::create_dir_all(target.join("bin")).expect("create fake closure");
+        let target_str = target.to_str().expect("utf-8 temp path");
+
+        std::fs::write(target.join("nixdeploy-receiver.json"), "top").expect("write top");
+        std::fs::write(target.join("bin/nixdeploy-receiver.json"), "bin").expect("write bin");
+        for backend in [Backend::Nixos, Backend::HomeManager, Backend::NixDarwin] {
+            assert_eq!(
+                read_shipped_config(backend, target_str),
+                Ok(Some("top".to_string())),
+                "{backend}"
+            );
+        }
+        assert_eq!(
+            read_shipped_config(Backend::SystemManager, target_str),
+            Ok(Some("bin".to_string()))
+        );
+
+        std::fs::remove_file(target.join("nixdeploy-receiver.json")).expect("remove top");
+        assert_eq!(read_shipped_config(Backend::Nixos, target_str), Ok(None));
+        std::fs::remove_dir_all(&target).ok();
     }
 
     #[test]

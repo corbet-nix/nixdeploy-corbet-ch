@@ -1385,6 +1385,20 @@ impl Env for ReceiverEnv {
         // The store of this world already holds every path (`EverythingPresent`).
         Ok(())
     }
+    fn shipped_config(
+        &self,
+        cfg: &ReceiverConfig,
+        _target: &str,
+    ) -> Result<Option<String>, String> {
+        // Every closure of this world ships the receiving config's own plane and gate.
+        Ok(Some(
+            serde_json::json!({
+                "plane": { "name": cfg.plane.name, "backend": cfg.plane.backend.as_str() },
+                "healthGate": cfg.health_gate,
+            })
+            .to_string(),
+        ))
+    }
     fn now_unix(&self) -> u64 {
         1_700_000_000
     }

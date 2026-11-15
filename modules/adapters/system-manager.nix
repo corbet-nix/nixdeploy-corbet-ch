@@ -293,6 +293,15 @@ in
       (forward "nixSettings" (cfg.receiver.activation.nixSettings {
         inherit (cfg.receiver) httpConnections downloadBufferSize;
       }))
+      # The closure carries its own receiver config (see nixos.nix's identical entry). The
+      # system-manager top level is a fixed link farm (`toplevel` in its `nix/lib.nix`) whose
+      # only open directory is `bin/`, filled from `build.scripts` under each entry's name.
+      {
+        build.scripts.nixdeploy-receiver-config =
+          pkgs.runCommandLocal "nixdeploy-receiver.json" { } ''
+            ln -s ${cfg.receiver.configFile} $out
+          '';
+      }
     ]))
 
     (lib.mkIf cfg.publisher.enable

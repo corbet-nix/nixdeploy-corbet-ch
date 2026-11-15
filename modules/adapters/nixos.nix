@@ -299,6 +299,14 @@ in
       (forward "nixSettings" (cfg.receiver.activation.nixSettings {
         inherit (cfg.receiver) httpConnections downloadBufferSize;
       }))
+      # The closure carries its own receiver config, so a receiver judges it by the health
+      # gate it ships (`receive::shipped_config_path`, `receiver.configFile`'s description).
+      # The top directory, beside `switch-inhibitors`: `bin/` is created later, without -p.
+      {
+        system.systemBuilderCommands = ''
+          ln -s ${cfg.receiver.configFile} $out/nixdeploy-receiver.json
+        '';
+      }
     ]))
 
     (lib.mkIf cfg.publisher.enable

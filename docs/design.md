@@ -108,6 +108,19 @@ delta sizing or activation. A different published store path proceeds normally a
 stale pin once it passes health; retrying the exact same immutable closure before then requires
 an operator to remove the plane-scoped pin explicitly.
 
+The health gate that judges a closure is the closure's own. The receiver process running a
+switch was started by the previous generation's unit with that generation's config, so its
+`healthGate` describes the old machine: a target that removes a gated service (and the probe
+with it) would fail the old probe, roll back and stay pinned, and no such change could ever
+land by publication (the e2-micro, 2026-11-15, removing cal.com). Every backend adapter
+therefore links the rendered receiver config into the closure it builds, at one fixed place
+(`nixdeploy-receiver.json` at the top, `bin/nixdeploy-receiver.json` on system-manager), and
+the receiver reads the gate from there: for a new target once it is realized and before
+anything changes the machine, for an already-current closure on the full-path check. A target
+that carries no such config for this plane cannot be judged and is refused before activation
+(`Compatibility`, not pinned); an empty list is a declared gate and passes. Rollback is
+unchanged: it restores the exact previous closure and runs no gate.
+
 Boot-role reconciliation also crosses a deliberate tick boundary. A receiver run that changes
 the system target stops after activation and health verification. The next scheduled run, now
 started from the active target's unit and config, sees that target already current and invokes

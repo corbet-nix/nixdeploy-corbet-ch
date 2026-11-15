@@ -128,6 +128,21 @@ struct TestEnv {
     realize_calls: RefCell<Vec<String>>,
     /// When set, `realize` fails with this detail: a truncated NAR or an unreachable cache.
     realize_error: RefCell<Option<String>>,
+    /// The receiver config each fake closure carries for itself (`Some(text)`, or `None`: the
+    /// closure carries none). A closure not listed ships the receiving config's own plane and
+    /// health gate -- the ordinary publication, which does not change the gate.
+    shipped: RefCell<HashMap<String, Option<String>>>,
+    /// Every closure whose shipped config the receiver asked for.
+    shipped_reads: RefCell<Vec<String>>,
+}
+
+/// The receiver config a closure ships, reduced to what judging reads, in the module's shape.
+fn shipped_config(plane: &str, identity: Option<&str>, gate: &[String]) -> String {
+    let mut plane_json = serde_json::json!({ "name": plane, "backend": plane });
+    if let Some(identity) = identity {
+        plane_json["identity"] = identity.into();
+    }
+    serde_json::json!({ "plane": plane_json, "healthGate": gate }).to_string()
 }
 
 impl Env for TestEnv {
@@ -165,6 +180,26 @@ impl Env for TestEnv {
             Some(detail) => Err(detail.clone()),
             None => Ok(()),
         }
+    }
+
+    fn shipped_config(&self, cfg: &ReceiverConfig, target: &str) -> Result<Option<String>, String> {
+        self.shipped_reads.borrow_mut().push(target.to_string());
+        Ok(match self.shipped.borrow().get(target) {
+            Some(shipped) => shipped.clone(),
+            None => {
+                let mut plane = serde_json::json!({
+                    "name": cfg.plane.name,
+                    "backend": cfg.plane.backend.as_str(),
+                });
+                if let Some(identity) = &cfg.plane.identity {
+                    plane["identity"] = identity.as_str().into();
+                }
+                Some(
+                    serde_json::json!({ "plane": plane, "healthGate": cfg.health_gate })
+                        .to_string(),
+                )
+            }
+        })
     }
 
     fn now_unix(&self) -> u64 {
@@ -503,6 +538,49 @@ impl Fixture {
         (config, receiver_state, attempts)
     }
 
+    /// The e2-micro's shape (2026-11-15): the running generation runs a service (`service`, a
+    /// marker file present while it runs) and its health gate probes it. Activating the target
+    /// removes the service; rolling back restores the old closure and the service. Every
+    /// activation is counted. Returns (config, receiver state, activation attempts, the running
+    /// gate command).
+    fn gated_service_config(&self, service: &Path) -> (PathBuf, PathBuf, PathBuf, String) {
+        let receiver_state = self.dir.join("gated-service-state");
+        fs::create_dir_all(&receiver_state).expect("create receiver state directory");
+        fs::write(service, "active").expect("start the gated service");
+        let attempts = self.dir.join("gated-service-attempts");
+        let activate = sh(&format!(
+            "printf %s $0 > {state}; printf x >> {attempts}; rm -f {service}",
+            state = self.state.display(),
+            attempts = attempts.display(),
+            service = service.display(),
+        ));
+        let current = sh(&format!("cat {}", self.state.display()));
+        let rollback = sh(&format!(
+            "printf %s {old} > {state}; printf active > {service}",
+            old = OLD_PATH,
+            state = self.state.display(),
+            service = service.display(),
+        ));
+        let running_gate = sh(&format!("test -e {}", service.display()));
+
+        let json = serde_json::json!({
+            "manifest": { "url": MANIFEST_URL, "publicKey": self.public_key },
+            "plane": { "name": "nixos", "backend": "nixos" },
+            "stateDirectory": receiver_state,
+            "maxInplaceDeltaBytes": 10000,
+            "activation": { "activate": activate, "currentPath": current, "rollback": rollback },
+            "healthGate": [running_gate],
+            "metrics": {}
+        });
+        let config = self.dir.join("gated-service-config.json");
+        fs::write(
+            &config,
+            serde_json::to_vec_pretty(&json).expect("serialize config"),
+        )
+        .expect("write gated service config");
+        (config, receiver_state, attempts, running_gate)
+    }
+
     /// Models switch-to-configuration's partial-success shape: it selects the target, then
     /// exits 4 because one or more unit jobs failed. `rollback_status` lets tests distinguish
     /// a fully completed rollback from one that merely moved the current-path marker.
@@ -763,6 +841,8 @@ impl Fixture {
             boot_id: "test-boot".to_string(),
             realize_calls: RefCell::new(Vec::new()),
             realize_error: RefCell::new(None),
+            shipped: RefCell::new(HashMap::new()),
+            shipped_reads: RefCell::new(Vec::new()),
         }
     }
 
@@ -1917,6 +1997,231 @@ fn a_health_rejected_immutable_target_is_rolled_back_once_and_never_activated_ag
         1,
         "the pin must stop a repeat before even recomputing the same delta"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// A target is judged by the health gate it ships, never by the running generation's
+// ---------------------------------------------------------------------------------------
+
+/// The e2-micro on 2026-11-15: the running gate required cal.com; the published target removed
+/// cal.com and the gate's cal.com probes with it. Judged by the RUNNING gate it activated, failed
+/// after 240 s, rolled back and stayed pinned, so no commit removing a gated service could ever
+/// land. Judged by the gate it ships, it converges.
+#[test]
+fn a_target_that_removes_a_gated_service_and_its_probe_converges() {
+    let fixture = Fixture::new("gate-removed-service", None);
+    let service = fixture.dir.join("calcom.service");
+    let (config, receiver_state, attempts, running_gate) = fixture.gated_service_config(&service);
+    let target_gate_runs = fixture.dir.join("target-gate-runs");
+    let target_gate = sh(&format!(
+        "printf x >> {runs}; test \"$(cat {state})\" = {new}",
+        runs = target_gate_runs.display(),
+        state = fixture.state.display(),
+        new = NEW_PATH,
+    ));
+    let env = fixture.env(None);
+    env.shipped.borrow_mut().insert(
+        NEW_PATH.to_string(),
+        Some(shipped_config(
+            "nixos",
+            None,
+            std::slice::from_ref(&target_gate),
+        )),
+    );
+
+    assert_eq!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged {
+            from: OLD_PATH.to_string(),
+            to: NEW_PATH.to_string(),
+        }
+    );
+    assert_eq!(fixture.current_path(), NEW_PATH);
+    assert!(!service.exists(), "the target removed the gated service");
+    assert_eq!(fs::read_to_string(&attempts).unwrap(), "x");
+    assert_eq!(
+        fs::read_to_string(&target_gate_runs).unwrap(),
+        "x",
+        "the target's own gate judged it, once, after the switch"
+    );
+    assert!(
+        !receiver_state.join("rejected-target-nixos.json").exists(),
+        "a healthy target must not be pinned"
+    );
+    // The running generation's gate (`test -e <service>`) would have rejected this healthy
+    // machine: the service it probes is gone with the target that removed it.
+    assert!(running_gate.contains("test -e"), "{running_gate}");
+}
+
+/// A publication that leaves the gate as it is behaves exactly as before: the same gate judges
+/// the target after the switch, and a failure rolls back exactly and pins the target.
+#[test]
+fn a_target_with_an_unchanged_gate_is_judged_as_before() {
+    // The gate passes: converged.
+    let fixture = Fixture::new("gate-unchanged-healthy", None);
+    let runs = fixture.dir.join("unchanged-gate-runs");
+    let gate = sh(&format!("printf x >> {}", runs.display()));
+    let config = fixture.config_with_health_gate(&gate);
+    let env = fixture.env(None);
+    env.shipped.borrow_mut().insert(
+        NEW_PATH.to_string(),
+        Some(shipped_config("nixos", None, std::slice::from_ref(&gate))),
+    );
+    assert_eq!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged {
+            from: OLD_PATH.to_string(),
+            to: NEW_PATH.to_string(),
+        }
+    );
+    assert_eq!(fs::read_to_string(&runs).unwrap(), "x");
+
+    // The gate fails after the switch: the target still probes the service it removes, so the
+    // rejection, exact rollback and pin are what they always were.
+    let fixture = Fixture::new("gate-unchanged-unhealthy", None);
+    let service = fixture.dir.join("calcom.service");
+    let (config, receiver_state, attempts, running_gate) = fixture.gated_service_config(&service);
+    let env = fixture.env(None);
+    env.shipped.borrow_mut().insert(
+        NEW_PATH.to_string(),
+        Some(shipped_config(
+            "nixos",
+            None,
+            std::slice::from_ref(&running_gate),
+        )),
+    );
+    match nixdeploy::receive::run_with(&config, &env) {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(stage, Stage::HealthCheckFailed);
+            assert!(detail.contains("rolled back exactly"), "{detail}");
+            assert!(detail.contains("test -e"), "{detail}");
+        }
+        other => panic!("want the health rejection, got {other:?}"),
+    }
+    assert_eq!(fixture.current_path(), OLD_PATH, "rolled back exactly");
+    assert!(service.exists(), "the rollback restored the service");
+    assert_eq!(fs::read_to_string(&attempts).unwrap(), "x");
+    let pin = fs::read_to_string(receiver_state.join("rejected-target-nixos.json"))
+        .expect("the rejected target is pinned");
+    assert!(pin.contains(NEW_PATH), "{pin}");
+}
+
+/// The other direction: a target whose OWN gate fails is rejected even when the running
+/// generation's gate would have passed it.
+#[test]
+fn a_target_failing_its_own_gate_is_rolled_back_even_if_the_running_gate_passes() {
+    let fixture = Fixture::new("gate-target-stricter", None);
+    let config = fixture.config_with_health_gate(&sh("exit 0"));
+    let env = fixture.env(None);
+    env.shipped.borrow_mut().insert(
+        NEW_PATH.to_string(),
+        Some(shipped_config("nixos", None, &[sh("exit 7")])),
+    );
+    // `config_with_health_gate` declares no rollback command: the rejection says so loudly.
+    match nixdeploy::receive::run_with(&config, &env) {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(stage, Stage::Rollback);
+            assert!(detail.contains("exit 7"), "{detail}");
+            assert!(detail.contains("health gate command"), "{detail}");
+        }
+        other => panic!("want the target's own gate to reject it, got {other:?}"),
+    }
+    let pin = fs::read_to_string(
+        fixture
+            .dir
+            .join("receiver-state/rejected-target-nixos.json"),
+    )
+    .expect("the rejected target is pinned");
+    assert!(pin.contains(NEW_PATH), "{pin}");
+}
+
+/// Fail closed: a target whose closure carries no receiver config for this plane cannot be
+/// judged, so it is refused before anything changes the machine, and is not pinned.
+#[test]
+fn a_target_that_ships_no_gate_is_refused_untouched() {
+    for (tag, shipped, want) in [
+        (
+            "gate-absent",
+            None,
+            "carries no receiver config at nixdeploy-receiver.json",
+        ),
+        (
+            "gate-key-missing",
+            Some(r#"{ "plane": { "name": "nixos", "backend": "nixos" } }"#.to_string()),
+            "healthGate",
+        ),
+        (
+            "gate-other-plane",
+            Some(shipped_config("home-manager", Some("alice"), &[])),
+            "not this receiver's plane",
+        ),
+    ] {
+        let fixture = Fixture::new(tag, None);
+        let service = fixture.dir.join("calcom.service");
+        let (config, receiver_state, attempts, _) = fixture.gated_service_config(&service);
+        let env = fixture.env(None);
+        env.shipped
+            .borrow_mut()
+            .insert(NEW_PATH.to_string(), shipped);
+
+        match nixdeploy::receive::run_with(&config, &env) {
+            Outcome::Failed { stage, detail } => {
+                assert_eq!(stage, Stage::Compatibility, "{tag}");
+                assert!(detail.contains(want), "{tag}: {detail}");
+                assert!(detail.contains("nothing was activated"), "{tag}: {detail}");
+            }
+            other => panic!("{tag}: want a compatibility refusal, got {other:?}"),
+        }
+        assert_eq!(
+            *env.realize_calls.borrow(),
+            vec![NEW_PATH.to_string()],
+            "{tag}: the gate is read from the realized closure"
+        );
+        assert_eq!(fixture.current_path(), OLD_PATH, "{tag}");
+        assert!(!attempts.exists(), "{tag}: nothing may be activated");
+        assert!(service.exists(), "{tag}");
+        assert!(
+            !receiver_state.join("rejected-target-nixos.json").exists(),
+            "{tag}: an unjudgeable target is refused, not pinned"
+        );
+    }
+}
+
+/// An already-current closure is judged by its own gate too: a watcher started by the previous
+/// generation still holds that generation's config after the switches it performs.
+#[test]
+fn an_already_current_closure_is_judged_by_its_own_gate() {
+    let fixture = Fixture::new("gate-current-own", None);
+    let config = fixture.config_with_health_gate(&sh("exit 9"));
+    fs::write(&fixture.state, NEW_PATH).unwrap();
+    let env = fixture.env(None);
+    env.shipped.borrow_mut().insert(
+        NEW_PATH.to_string(),
+        Some(shipped_config("nixos", None, &[sh("exit 0")])),
+    );
+    assert_eq!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::AlreadyCurrent {
+            rev: NEW_PATH.to_string()
+        }
+    );
+    assert_eq!(*env.shipped_reads.borrow(), vec![NEW_PATH.to_string()]);
+
+    // Its gate cannot be resolved: unverified, never green, and nothing is changed.
+    let fixture = Fixture::new("gate-current-absent", None);
+    let config = fixture.config_with_health_gate(&sh("exit 0"));
+    fs::write(&fixture.state, NEW_PATH).unwrap();
+    let env = fixture.env(None);
+    env.shipped.borrow_mut().insert(NEW_PATH.to_string(), None);
+    match nixdeploy::receive::run_with(&config, &env) {
+        Outcome::Failed { stage, detail } => {
+            assert_eq!(stage, Stage::HealthCheckUnavailable);
+            assert!(detail.contains("cannot be resolved"), "{detail}");
+        }
+        other => panic!("want an unverified current closure, got {other:?}"),
+    }
+    assert_eq!(fixture.current_path(), NEW_PATH);
+    assert_eq!(*env.delta_calls.borrow(), 0);
 }
 
 #[test]

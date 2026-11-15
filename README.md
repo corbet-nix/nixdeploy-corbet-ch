@@ -201,6 +201,11 @@ Nix store path is immutable, publishing a new store path is the normal recovery;
 healthy convergence clears the stale pin. Removing the pin earlier is an explicit operator
 override to retry the exact same closure.
 
+A closure is judged by the health gate it ships, never by the running generation's: every
+adapter links the rendered config into the closure (`nixdeploy-receiver.json`, on system-manager
+`bin/nixdeploy-receiver.json`), and the receiver reads `healthGate` from there. A target without
+it is refused before activation with `Failed { stage: compatibility }` and is not pinned.
+
 A fetch failure never pins. After the ceiling decision and before any hold check or actuator,
 the receiver substitutes the exact signed closure itself (`nix-store --realise <target>` from
 the configured Nix's own `bin`, builders disabled). If the cache is unreachable or a NAR

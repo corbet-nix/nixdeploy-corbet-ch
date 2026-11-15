@@ -786,6 +786,13 @@ in
           Exposed so that an operator who sets `configPath` somewhere else can point their
           own copy mechanism at the same bytes, e.g.
           `environment.etc."nixdeploy/config.json".source = config.nixdeploy.receiver.configFile;`
+
+          Every backend adapter also links this file into the closure it builds, at one fixed
+          place per backend (`nixdeploy-receiver.json` in the closure's top directory;
+          `bin/nixdeploy-receiver.json` on system-manager, whose top level only opens `bin/`;
+          `src/receive.rs`'s `shipped_config_path`). That is how a receiver judges a target by
+          the `healthGate` the target itself ships rather than by the one of the generation it
+          is running from.
         '';
       };
 
@@ -928,6 +935,13 @@ in
           A failure immediately after activation triggers `rollback` where the backend has
           one; a failure on an already-current check is reported without pretending that
           timer tick changed the machine.
+
+          A closure is judged by its OWN gate: the receiver reads this list from the config
+          the closure carries (see `configFile`), not from the config of the generation it is
+          running from. So a configuration that removes a service removes its probe from the
+          gate in the same change, and the closure that drops both is judged without the
+          probe. A target that carries no such config is refused before activation (stage
+          `compatibility`, not pinned); an empty list is a declared gate and passes.
 
           A check that cannot RUN must be distinguished from a check that FAILED. An
           unreachable interpreter, a missing binary or a command not found is a broken

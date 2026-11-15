@@ -72,6 +72,8 @@ let
       users = lib.mkOption { type = lib.types.attrs; default = { }; };
       home = lib.mkOption { type = lib.types.attrs; default = { }; };
       xdg = lib.mkOption { type = lib.types.attrs; default = { }; };
+      # The adapter links the receiver config into the closure through `build.scripts`.
+      build = lib.mkOption { type = lib.types.attrs; default = { }; };
       assertions = lib.mkOption { type = lib.types.listOf lib.types.unspecified; default = [ ]; };
     };
   };

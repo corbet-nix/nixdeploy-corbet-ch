@@ -139,6 +139,10 @@ let
       users = lib.mkOption { type = lib.types.attrs; default = { }; };
       home = lib.mkOption { type = lib.types.attrs; default = { }; };
       xdg = lib.mkOption { type = lib.types.attrs; default = { }; };
+      # Where the adapters link the receiver config into the closure: NixOS and nix-darwin
+      # `system.systemBuilderCommands`, system-manager `build.scripts`.
+      system = lib.mkOption { type = lib.types.attrs; default = { }; };
+      build = lib.mkOption { type = lib.types.attrs; default = { }; };
       assertions = lib.mkOption { type = lib.types.listOf lib.types.unspecified; default = [ ]; };
     };
   };
@@ -508,8 +512,41 @@ in
     (disabledOut.systemd == { }
       && disabledOut.launchd == { }
       && disabledOut.nix == { }
-      && disabledOut.users == { })
-    "expected a machine with receiver.enable = false to get no systemd unit, no launchd daemon and no nix settings")
+      && disabledOut.users == { }
+      && disabledOut.system == { })
+    "expected a machine with receiver.enable = false to get no systemd unit, no launchd daemon, no nix settings and no receiver config in its closure")
+
+  # =========================================================================================
+  # The closure carries its own receiver config -- the seam with `shipped_config_path`
+  # =========================================================================================
+
+  # A receiver judges a target by the health gate the TARGET ships, read from the target's own
+  # rendered config at one fixed place per backend (src/receive.rs `shipped_config_path`):
+  # `nixdeploy-receiver.json` in the top directory, `bin/nixdeploy-receiver.json` on
+  # system-manager. A closure without it is refused, so an adapter that stopped linking it, or
+  # linked it elsewhere, would stop every machine of that backend from converging.
+  (check "emission/every-backend-links-its-config-into-the-closure"
+    (
+      let
+        topLink = out: "ln -s ${toString out.nixdeploy.receiver.configFile} $out/nixdeploy-receiver.json";
+        smEntry = smOut.build.scripts.nixdeploy-receiver-config;
+      in
+      contains (topLink nixosOut) nixosOut.system.systemBuilderCommands
+      && contains (topLink darwinOut) darwinOut.system.systemBuilderCommands
+      && contains (topLink homeOut) homeOut.home.extraBuilderCommands
+      && smEntry.name == "nixdeploy-receiver.json"
+      && contains "ln -s ${toString smOut.nixdeploy.receiver.configFile} $out" smEntry.buildCommand
+    )
+    "expected NixOS, nix-darwin and Home Manager to link receiver.configFile to $out/nixdeploy-receiver.json, and system-manager to add a build.scripts entry named nixdeploy-receiver.json (its bin/) linking it")
+
+  # Through the real evaluators: NixOS's top-level builder and Home Manager's generation builder
+  # interpolate exactly these options, so the file is in the closure they build.
+  (check "emission/real-evaluators-link-the-config-into-the-closure"
+    (contains "ln -s ${toString realNixos.nixdeploy.receiver.configFile} $out/nixdeploy-receiver.json"
+      realNixos.system.systemBuilderCommands
+      && contains "ln -s ${toString realHomeManager.config.nixdeploy.receiver.configFile} $out/nixdeploy-receiver.json"
+      realHomeManager.config.home.extraBuilderCommands)
+    "expected real NixOS system.systemBuilderCommands and real Home Manager home.extraBuilderCommands to link the rendered receiver config into the closure")
 
   # =========================================================================================
   # The rendered config file -- the seam with src/receive.rs

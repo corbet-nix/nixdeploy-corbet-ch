@@ -277,6 +277,12 @@ in
       (forward "nixSettings" (cfg.receiver.activation.nixSettings {
         inherit (cfg.receiver) httpConnections downloadBufferSize;
       }))
+      # The closure carries its own receiver config (see nixos.nix's identical entry).
+      {
+        system.systemBuilderCommands = ''
+          ln -s ${cfg.receiver.configFile} $out/nixdeploy-receiver.json
+        '';
+      }
     ]))
 
     (lib.mkIf cfg.publisher.enable

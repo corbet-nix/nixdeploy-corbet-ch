@@ -177,6 +177,12 @@ pub enum Stage {
     /// daemon. Distribution branding is deliberately irrelevant: compatibility compares
     /// the signed requirement with the daemon's own version, so upstream and Determinate
     /// clients can coexist without pretending all revisions are interchangeable.
+    ///
+    /// Also: the realized target cannot be judged, because its closure carries no receiver
+    /// config for this plane with a `healthGate` at its backend's fixed place
+    /// (`receive::shipped_config_path`). A target is only ever judged by its own gate, so one
+    /// without a readable gate is refused before activation, unpinned, like any other
+    /// incompatibility.
     Compatibility,
     /// Persistent receiver state could not be prepared, read, parsed, or updated. This is
     /// checked before delta sizing or activation so a receiver never repeatedly applies a
