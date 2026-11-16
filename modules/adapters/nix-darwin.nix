@@ -73,7 +73,8 @@ let
   # Same absolute-store-path convention as nixos.nix and system-manager.nix in this
   # directory -- see either file's identical comment for why a bare tool name resolved off
   # an unknown PATH is never acceptable here.
-  nixEnv = "${pkgs.nix}/bin/nix-env";
+  # The profile tool of the same Nix the receiver runs (`receiver.nixBinary`), as in nixos.nix.
+  nixEnv = "${builtins.dirOf cfg.receiver.nixBinary}/nix-env";
   readlink = "${pkgs.coreutils}/bin/readlink";
 
   # Single definition of "what generation is registered right now" -- see nixos.nix's

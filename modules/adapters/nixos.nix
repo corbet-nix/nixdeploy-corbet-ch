@@ -110,7 +110,9 @@ let
   # `$target/bin/switch-to-configuration` is the one exception, and it is not really an
   # exception: it is a store path too, just one supplied at RUN time (the argument this
   # adapter is handed) rather than baked in at eval time.
-  nixEnv = "${pkgs.nix}/bin/nix-env";
+  # The profile tool of the SAME Nix the receiver runs (`receiver.nixBinary`: the host's `nix.package`), never a
+  # second Nix from `pkgs`: a host on another Nix (Determinate) carried a whole extra nix + boost + icu only for this line.
+  nixEnv = "${builtins.dirOf cfg.receiver.nixBinary}/nix-env";
   readlink = "${pkgs.coreutils}/bin/readlink";
   mktemp = "${pkgs.coreutils}/bin/mktemp";
   rm = "${pkgs.coreutils}/bin/rm";

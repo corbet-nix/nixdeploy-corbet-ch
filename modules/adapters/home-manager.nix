@@ -23,8 +23,8 @@ let
   cacheHome = toString config.xdg.cacheHome;
 
   q = lib.escapeShellArg;
-  nixEnv = "${pkgs.nix}/bin/nix-env";
   nixBin = builtins.dirOf cfg.receiver.nixBinary;
+  nixEnv = "${nixBin}/nix-env"; # the same Nix the receiver runs, as in nixos.nix
   readlink = "${pkgs.coreutils}/bin/readlink";
   install = "${pkgs.coreutils}/bin/install";
 
