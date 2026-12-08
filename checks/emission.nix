@@ -705,10 +705,10 @@ in
     (
       let
         declared = configJsonOf (evalWith "nixos" (lib.recursiveUpdate receiverFixture {
-          nixdeploy.receiver.hostKey = "archlxc";
+          nixdeploy.receiver.hostKey = "workstation";
         }));
       in
-      declared.hostKey == "archlxc" && !(nixosConfig ? hostKey)
+      declared.hostKey == "workstation" && !(nixosConfig ? hostKey)
     )
     "expected `hostKey` to be rendered verbatim when set and omitted (never null) when unset")
 

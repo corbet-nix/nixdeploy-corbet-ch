@@ -104,7 +104,7 @@ fn two_hosts() -> BTreeMap<String, ReleaseHostEntry> {
 fn system_manager_plane_may_attest_unmanaged_boot() {
     let set = DeploymentSet::new(
         [(
-            "corbet-archlxc".to_string(),
+            "workstation".to_string(),
             ReleaseHostEntry {
                 planes: [(
                     "system-manager".to_string(),

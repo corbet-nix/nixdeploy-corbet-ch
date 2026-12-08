@@ -717,7 +717,7 @@ in
         url = mkOption {
           type = types.nullOr types.str;
           default = null;
-          example = "https://rollout.corbet.ch/nixdeploy/events";
+          example = "https://rollout.example.org/nixdeploy/events";
           description = ''
             The site notifier's Server-Sent-Events endpoint (`nixdeploy notify`). When set,
             this plane's receiver is driven by a long-lived subscription instead of the timer:
@@ -740,7 +740,7 @@ in
       hostKey = mkOption {
         type = types.nullOr types.str;
         default = null;
-        example = "archlxc";
+        example = "workstation";
         description = ''
           The key this machine looks itself up by in the signed manifest's `hosts` map.
           Null (the default) keeps the historical rule: the OS hostname from
