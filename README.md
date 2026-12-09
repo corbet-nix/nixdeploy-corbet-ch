@@ -339,3 +339,15 @@ repository's CI selects Nix checks through `.ci/ccid.toml`.
 - [`docs/event-channel.md`](docs/event-channel.md) — `notify` and `watch`.
 - [`modules/adapters/README.md`](modules/adapters/README.md) — the activation
   and provisioning registries.
+
+## Design direction
+
+Design decisions for the system this repository is part of. Items under "Planned" are not built yet.
+
+- Configuration is written in Nix.
+
+Planned:
+
+- Delivery uses Flux, event-driven, with caching for slow uplinks.
+- Policy rules are defined once and enforced in CI and at admission.
+- Each nix* repo deploys one domain; site values live in a separate private configuration.
