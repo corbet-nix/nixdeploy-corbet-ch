@@ -1,272 +1,91 @@
 # nixdeploy
 
-The mechanism for getting a **prebuilt** Nix closure onto a machine that did not
-build it, and knowing afterwards whether it actually got there.
+`nixdeploy` delivers a **prebuilt** Nix closure to a machine that did not build
+it, and records whether the delivery arrived. It is one Rust binary with two
+halves:
 
-One problem, stated precisely:
+- a **publisher** that signs a manifest naming the exact, cache-available store
+  paths each host plane should run; it never evaluates, builds, uploads or
+  serves anything;
+- a **receiver** that runs on each managed machine, verifies the signature,
+  sizes the change against that machine's own store from `.narinfo` metadata,
+  and then activates, refuses, holds, rolls back or requests a reimage, printing
+  one typed JSON outcome.
 
-> A capable builder has produced a system closure for some machine. That machine
-> must end up running it. The machine may be too small to evaluate or build
-> anything itself, may be on a different platform than the builder, may be
-> unreachable from the builder, and may be too small to survive activating a
-> large change in place.
+The repository also ships Nix modules for four activation backends (NixOS,
+system-manager, Home Manager and nix-darwin) and a content-addressed release
+service (`promote`, `recover`, `rollout`) for staged delivery.
 
-Everything in this repo follows from that sentence.
+## Role in the nix* family
 
-## Role in the nix* team
+`nixdeploy` owns the delivery and deployment path from a built artifact to an
+observed deployment outcome: publication, transport, receiver convergence,
+activation, rollback, health acceptance, staged rollout, and reimage requests.
+It does not produce the artifact: boot artifacts and boot verification belong to
+`nixboot`, and device-class facts belong to the class repositories.
 
-**nixdeploy is the delivery and deployment specialist.** It is the sole owner
-of the path from a successfully built artifact to an observed deployment
-outcome across NixOS, system-manager, and Home Manager where that plane can
-participate. That includes publication, transport, receiver convergence,
-raw-device or provider materialisation, slot rotation and selection,
-activation, rollback, health acceptance, image upload/registration and
-reimage. It may trigger a build on Crow, but Crow performs the build and
-nixdeploy does not become a build engine.
+Flake inputs are `nixpkgs` and `home-manager`. Home Manager is used by the
+checks, not by the module surface. There are deliberately **no sibling `nix*`
+flake inputs**: host facts are read by name from the operator's own namespace
+(`config.nixhost.stance.class` and `config.nixhost.stance.provider`, each with
+`or null`) rather than taken as a dependency. No sibling `nix*` repository lists
+this repository as a flake input.
 
-Device class and boot role are independent inputs to that delivery contract:
+It is not a builder, a cache uploader, a cloud provisioner, a CI system, a
+monitoring stack, or any operator's deployment policy. Sizes, cadences, health
+gates and provider commands are inputs.
 
-- `nixarch`, `nixnas`, and `nixvps` describe class-specific runtime,
-  hardware, storage, or provider facts;
-- `primary` and `nixrescue` identify the purpose of a boot artifact;
-- nixboot produces and verifies the boot artifact, while nixrescue produces
-  recovery content and runtime; and
-- nixdeploy delivers either role to any applicable class and records what
-  actually happened.
+## Flake outputs
 
-Concrete hostnames, addresses, disks, cloud projects and image identities,
-accounts, UID/GID assignments, endpoints, credentials, keys, resource limits,
-cadences and production policy values belong in private Infra and secrets.
-Provider-specific OpenTofu and command adapters are private inputs that
-nixdeploy orchestrates; they are not public defaults in this repository.
+| Output | Contents |
+|---|---|
+| `nixosModules.nixdeploy`, `nixosModules.default` | The backend-neutral option surface (`modules/default.nix`). |
+| `nixosModules.backendAdapter` | The `nixos` activation adapter. |
+| `systemManagerModules.nixdeploy`, `.default`, `.backendAdapter` | The same option surface and the `system-manager` adapter. |
+| `homeManagerModules.nixdeploy`, `.default`, `.backendAdapter` | The same option surface and the `home-manager` adapter. |
+| `darwinModules.nixdeploy`, `.default`, `.backendAdapter` | The same option surface and the `nix-darwin` adapter. |
+| `backendAdapters.<name>` | The adapter files keyed by the exact `nixdeploy.backend` string: `nixos`, `system-manager`, `home-manager`, `nix-darwin`. |
+| `lib.narinfoDelta` | `lib/delta.nix`: narinfo parsing, size summation and the ceiling decision. |
+| `lib.manifestSchema` | `lib/manifest.nix`: schema-v3 manifest validation and rendering. |
+| `lib.provisioning` | A function of `pkgs` returning `mkAdapter`, the factory for `nixdeploy.publisher.provisioning` entries. |
+| `packages.<system>.nixdeploy`, `.default` | The `nixdeploy` binary built by `package.nix`. |
+| `devShells.<system>.default` | A development shell with the package's build inputs. |
+| `checks.<system>.*` | The eval and runtime checks described below. |
+| `formatter.<system>` | `nixpkgs-fmt`. |
 
-Today the repository has NixOS, system-manager, Home Manager and nix-darwin
-activation backends. The release path uses content-addressed deployment sets:
-each artifact carries its source revision, lock digest, builder/store versions,
-root NAR hash, complete closure digest and receiver compatibility requirements.
-The signed payload and signature travel in one atomically replaced file. See
-[`docs/release-system.md`](docs/release-system.md) for the release transaction
-and the one-way schema-v3 migration. Schema version 3 remains read-only during
-that receiver-first cutover.
+`<system>` is one of `x86_64-linux`, `aarch64-linux` or `aarch64-darwin`.
 
-The current receiver can request
-provider materialisation of `primary` after an over-ceiling refusal;
-`nixrescue` is represented and verified but returns a typed refusal until its
-actuator exists. Off-target recovery, image upload/registration and several
-post-boot observations remain incomplete. Those gaps are migration work in
-nixdeploy, not reasons to add another delivery mechanism elsewhere.
+## Minimal usage
 
-A delivery outcome must distinguish at least: closure installed, userspace
-activated, boot artifact installed, reboot required, boot verified, and health
-accepted or rolled back. A successful userspace switch must not be reported as
-a verified boot. Reboot authority is explicit: nixdeploy may report and stage
-`reboot required`, but must not turn that into an unattended reboot unless the
-private deployment policy explicitly grants it.
-
-## The shape
-
-```
-   builder ──► signed cache ──► deployment set ──► receiver ──► adapter ──► running
-                                      │                         │
-                 "host H / plane P is exact artifact X"   "how P becomes X"
-```
-
-- **The release service** names what every host plane should be running in a
-  signed, content-addressed **deployment set**. `nixdeploy promote` performs a
-  compare-and-swap promotion, writes the immutable release and signed journal,
-  then atomically moves the stable channel. It builds nothing and uploads nothing —
-  producing the closures and getting them into a binary cache the receivers
-  trust is the caller's job, done by whatever already does it. With `--rings` the
-  same release is delivered ring by ring, each ring opening only after the previous
-  one has reported healthy ([`docs/rings.md`](docs/rings.md)).
-- **The receiver** runs on each managed machine. It reads the manifest, decides
-  whether its configured plane can safely become that closure, and if so activates it. It is the
-  only component that decides anything about a machine, because it is the only
-  component that can observe that machine.
-- **Adapters** are small, per-platform implementations of the handful of verbs the
-  engine cannot know generically — how a machine becomes a closure, how it keeps
-  checking, and how it materialises a signed boot role.
-
-## Two adapter registries
-
-The engine is platform-agnostic. Two questions are not, and each is answered by a
-registry keyed off a fact the operator already declares about the machine:
-
-| Question | Keyed by | Adapter provides |
-|---|---|---|
-| "How do I become this closure, and how do I keep checking?" | backend (`nixos`, `system-manager`, `home-manager`, `nix-darwin`) | `activate`, `currentPath`, `rollback`, `schedule`, `nixSettings` |
-| "How do I materialise this signed boot role?" | provider (cloud, hypervisor, bare metal, …) | `reimage`, `imageRef` |
-
-Adding a platform is contributing an adapter, not editing the engine.
-
-## Usage
-
-### Manifest and granular publication
-
-The v4 release service is the production interface. See
-[`docs/release-system.md`](docs/release-system.md) for its candidate shape and
-`nixdeploy promote`/`recover` commands. The v3 interface below is retained only
-to upgrade receivers before the stable channel changes; new integrations should
-not publish it.
-
-Schema version 3 models a host as a set of independently targeted planes. A NixOS
-plane keeps its exact configuration `target` and also states its boot authority:
-
-```json
-{
-  "host-a": {
-    "planes": {
-      "system-manager": {
-        "backend": "system-manager",
-        "target": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-system"
-      },
-      "nixos": {
-        "backend": "nixos",
-        "target": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system",
-        "boot": {
-          "mode": "managed",
-          "roles": {
-            "primary": {
-              "artifact": "/nix/store/cccccccccccccccccccccccccccccccc-primary-boot",
-              "image": "provider-immutable-image-reference"
-            },
-            "nixrescue": {
-              "artifact": "/nix/store/dddddddddddddddddddddddddddddddd-nixrescue-boot"
-            }
-          }
-        }
-      }
-    }
-  }
-}
-```
-
-The plane names are the closed set `nixos`, `system-manager`, `home-manager`, and
-`nix-darwin`, and each name must equal its leaf's backend. `identity` is required only for
-`home-manager`. Every `target` is an immutable `/nix/store/...` path: the publisher never
-accepts an installable or evaluates it. A NixOS plane must carry either `{ "mode": "none" }`
-for a container or another system with no nixdeploy boot actuator, or `mode: "managed"`
-with a required `primary` artifact and an optional `nixrescue` artifact. An image reference,
-when available, belongs to its exact role artifact rather than to the plane. Boot roles are
-orthogonal to planes: publishing one selected NixOS leaf updates its configuration target
-and its complete role set atomically. There is one home-manager identity per host in this
-version; supporting several is a schema change, not an ambiguous naming convention.
-
-A complete publication replaces the complete manifest:
-
-```console
-nixdeploy publish --targets targets.json --revision REV \
-  --signing-key-file manifest.key --out manifest.json
-```
-
-Granular publication uses independent selector axes. Repeated `--host` values restrict
-hosts; repeated `--plane` values restrict plane names; when both are present their
-intersection is updated. A partial publication must name the current complete manifest as
-its base (including the base's sibling `.sig`), and every unselected leaf is preserved from
-it. The base signature must verify with the publication key before anything is carried
-forward:
-
-```console
-nixdeploy publish --targets candidates.json --base-manifest manifest.json \
-  --host host-a --plane system-manager --revision REV \
-  --signing-key-file manifest.key --out manifest.next.json
-```
-
-This is a safe read-modify-write operation, not a smaller replacement manifest: selecting
-one plane cannot remove the targets needed by every other receiver.
-
-A machine composes **two** modules: the option surface, and its backend's adapter.
-The pair is what `receiver.enable = true` turns into a running receiver — the
-option surface deliberately names no backend's option tree, so it cannot render a
-unit by itself (see `modules/adapters/apply.nix` for the module-system property
-that forces this, and why it is the same property the adapter registry exists for).
-
-### Filesystem and privilege contract
-
-System activation is privileged: replacing a system profile, writing `/etc` and restarting
-system units require UID 0. That privilege does **not** make the privileged account's home a
-suitable workspace or state directory. On the NixOS and system-manager backends, the
-receiver's systemd unit therefore declares:
-
-- `StateDirectory=nixdeploy` with `HOME=/var/lib/nixdeploy`;
-- `CacheDirectory=nixdeploy` with `XDG_CACHE_HOME=/var/cache/nixdeploy`;
-- `RuntimeDirectory=nixdeploy` for ephemeral runtime material.
-
-The receiver JSON contract names the persistent location as `stateDirectory` (default
-`/var/lib/nixdeploy`, matching the systemd declaration). Rejected targets are recorded there
-as plane-scoped `rejected-target-<plane>.json` files with mode `0600`. A target that partially
-activated or failed a health gate is pinned before rollback and is not activated on every
-timer tick: later runs stop before delta sizing with `Failed { stage: rejectedTarget }`. Because a
-Nix store path is immutable, publishing a new store path is the normal recovery; its first
-healthy convergence clears the stale pin. Removing the pin earlier is an explicit operator
-override to retry the exact same closure.
-
-A closure is judged by the health gate it ships, never by the running generation's: every
-adapter links the rendered config into the closure (`nixdeploy-receiver.json`, on system-manager
-`bin/nixdeploy-receiver.json`), and the receiver reads `healthGate` from there. A target without
-it is refused before activation with `Failed { stage: compatibility }` and is not pinned.
-
-A fetch failure never pins. After the ceiling decision and before any hold check or actuator,
-the receiver substitutes the exact signed closure itself (`nix-store --realise <target>` from
-the configured Nix's own `bin`, builders disabled). If the cache is unreachable or a NAR
-transfer breaks off, the run ends with `Failed { stage: realize }`: nothing was activated,
-nothing is rolled back, and no pin is written, so the next tick simply fetches again. Only an
-activation that ran and failed, or a failed health gate, rejects a target. (Before this step the
-actuator's own profile registration did the substitution, and a truncated download made the
-actuator exit non-zero: the receiver then pinned a perfectly good target on a network error.)
-
-An over-ceiling refusal is recorded first as
-`reimage-owed-<plane>.json`, also mode `0600`. That marker survives later failed timer runs
-and keeps `nixdeploy_reimage_owed` asserted until a later receiver run actually reports
-`Converged` or `AlreadyCurrent`. `Reimaged` means the provider accepted a request; when a
-replacement was requested, later observed convergence is what proves it landed.
-
-The Nix store and daemon state remain in their standard `/nix/store` and `/nix/var/nix`
-locations, and activation continues to manage `/etc` as the selected backend requires.
-Neither the receiver nor the publisher may use an administrator's home for generated state,
-cache, credentials or a checkout. The publisher needs no activation privileges: its systemd
-unit runs as an unprivileged service identity, receives the signing key through a private systemd
-credential, and owns `/var/lib/nixdeploy-publisher`, `/var/cache/nixdeploy-publisher` and
-`/run/nixdeploy-publisher`. Backend adapters must provide their platform's
-equivalent service-owned locations rather than inheriting a login account's HOME.
-
-A Home Manager plane is intentionally different: its receiver runs in the declared user's
-service manager, with `receiver.plane.identity` required to equal `home.username`. Its
-receiver state/cache/runtime directories are the `nixdeploy` children of that user's
-`XDG_STATE_HOME`, `XDG_CACHE_HOME`, and `XDG_RUNTIME_DIR`; its Home Manager generation and GC
-roots remain in Home Manager's own standard per-user locations. It neither runs as UID 0 nor
-uses a system account's home. A headless Linux user must have a persistent user manager (for
-example, systemd linger) if the timer must run while that user is logged out.
+A machine composes the option surface and exactly one backend adapter. The pair
+is what turns `nixdeploy.receiver.enable = true` into a scheduled receiver.
 
 ```nix
 {
-  inputs.nixdeploy.url = "github:corbet-nix/nixdeploy-corbet-ch";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixdeploy.url = "github:example/nixdeploy";
+  };
 
   outputs = { nixpkgs, nixdeploy, ... }: {
     nixosConfigurations.host-a = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       modules = [
-        nixdeploy.nixosModules.nixdeploy       # the option surface
-        nixdeploy.nixosModules.backendAdapter  # the "nixos" entry in the backend registry
+        nixdeploy.nixosModules.nixdeploy        # option surface
+        nixdeploy.nixosModules.backendAdapter   # nixos entry of the backend registry
 
         {
-          nixdeploy.backend = "nixos";
-          nixdeploy.provider = "example-provider";
+          nixdeploy = {
+            backend = "nixos";
+            provider = "example-provider";      # required when a ceiling is set
 
-          nixdeploy.receiver = {
-            enable = true;
-            manifest.url = "https://cache.example.org/manifest.json";
-            manifest.publicKey = "cache.example.org-1:<base64>";
-            maxInplaceDeltaBytes = 500 * 1024 * 1024;  # your ceiling; there is no default
-            interval = 3600;                           # seconds
-            # Optional: subscribe instead of polling. Setting the url removes the timer and
-            # runs `nixdeploy watch` against this endpoint (docs/event-channel.md).
-            # notify.url = "https://rollout.example.org/nixdeploy/events";
-            # Optional: one command that must exit zero before an activation (cluster ready,
-            # switch lease, maintenance window). Non-zero = Held, target not pinned.
-            # holdWhile = "/run/current-system/sw/bin/fra-guard";
-            httpConnections = 4;
-            downloadBufferSize = 64 * 1024 * 1024;
+            receiver = {
+              enable = true;
+              manifest.url = "https://cache.example.org/manifest.json";
+              manifest.publicKey = "cache.example.org-1:<base64>";
+              maxInplaceDeltaBytes = 500 * 1024 * 1024;
+              interval = 3600;
+            };
           };
         }
       ];
@@ -275,229 +94,248 @@ example, systemd linger) if the timer must run while that user is logged out.
 }
 ```
 
-`systemManagerModules.backendAdapter`, `homeManagerModules.backendAdapter`, and
-`darwinModules.backendAdapter` are the other entries, in the namespace each backend's module
-system reads. Code building configurations for mixed hosts can index all four by the same string
-it sets `nixdeploy.backend` to:
+Code building many machines can index the adapter by the same string it sets
+`nixdeploy.backend` to:
 
 ```nix
-modules = [ nixdeploy.nixosModules.nixdeploy nixdeploy.backendAdapters.${host.backend} ];
+modules = [
+  nixdeploy.nixosModules.nixdeploy
+  nixdeploy.backendAdapters.${host.backend}
+];
 ```
 
-A standalone Home Manager configuration composes the same pair but must bind the plane to
-the account it activates:
+A standalone Home Manager configuration composes
+`nixdeploy.homeManagerModules.nixdeploy` with
+`nixdeploy.homeManagerModules.backendAdapter`, sets
+`nixdeploy.backend = "home-manager"`, and must set
+`nixdeploy.receiver.plane.identity` to the same value as `home.username`.
 
-```nix
-home-manager.lib.homeManagerConfiguration {
-  inherit pkgs;
-  modules = [
-    nixdeploy.homeManagerModules.nixdeploy
-    nixdeploy.homeManagerModules.backendAdapter
-    {
-      home.username = "alice";
-      home.homeDirectory = "/home/alice";
-      home.stateVersion = "25.05"; # keep the account's existing Home Manager state version
-      nixdeploy.backend = "home-manager";
-      nixdeploy.receiver = {
-        enable = true;
-        plane.identity = "alice";
-        manifest.url = "https://cache.example.org/manifest.json";
-        manifest.publicKey = "cache.example.org-1:<base64>";
-      };
-    }
-  ];
-}
-```
+## Options
 
-The adapter registers each target in Home Manager's standard `home-manager` profile, runs
-the target's `activate --driver-version 1`, and regards
-`$XDG_STATE_HOME/home-manager/gcroots/current-home` as current only after activation has
-completed. Rollback moves that same standard profile back one generation and activates the
-result. `home.activationGenerateGcRoot` must remain enabled so that convergence is observable.
-On Linux, the receiver unit uses Home Manager's `X-SwitchMethod=keep-old`: an activation may
-install the receiver's replacement unit for the next timer tick, but it must not stop the
-in-flight receiver before the final `current-home` proof is written.
+### `nixdeploy`
 
-The same pair makes `nixdeploy.publisher.enable = true` a real service and timer on the
-NixOS and system-manager backends. It validates and atomically publishes an already-built v3
-target tree, and supports safe host/plane selection by merging into a complete base manifest.
-It does not evaluate, build, upload or serve anything. See
-[`docs/publisher.md`](docs/publisher.md) for the complete option set, bootstrap/partial-update
-rules and operating checks.
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `nixdeploy.backend` | `enum [ "nixos" "system-manager" "home-manager" "nix-darwin" ]` | required | Which module system composed this configuration. |
+| `nixdeploy.class` | `nullOr str` | `config.nixhost.stance.class or null` | Capability tier of the machine, in the operator's vocabulary. |
+| `nixdeploy.localBuildClasses` | `listOf str` | `[ ]` | `class` values that mean "builds its own closure". |
+| `nixdeploy.provider` | `nullOr str` | `config.nixhost.stance.provider or null` | Where the machine runs; key of the provisioning registry. |
 
-The second registry is populated by the operator, not by this repo, so it ships as
-a factory rather than a set of adapters, built against whichever `pkgs` will run
-the command:
+### `nixdeploy.receiver`
 
-```nix
-nixdeploy.publisher.provisioning.example-provider =
-  (nixdeploy.lib.provisioning pkgs).mkAdapter {
-    name = "example-provider";
-    runtimeInputs = [ pkgs.example-cli ];
-    reimageCommand = ''
-      example-cli instance replace \
-        --role "$BOOT_ROLE" \
-        --artifact "$BOOT_ARTIFACT" \
-        --image "$IMAGE_REF"
-    '';
-  };
-```
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `nixdeploy.receiver.enable` | `bool` | `false` | Enable the receiver on this machine. |
+| `nixdeploy.receiver.package` | `package` | `pkgs.callPackage ../package.nix { }` | The receiver binary placed in the scheduled unit. |
+| `nixdeploy.receiver.buildLocality` | `enum [ "remote" "local" ]` | derived (see below) | Whether this machine fetches its closure or builds it. |
+| `nixdeploy.receiver.maxInplaceDeltaBytes` | `nullOr ints.positive` | `null` | Largest in-place change, in bytes to fetch; above it the receiver refuses. `null` means no ceiling. |
+| `nixdeploy.receiver.holdUnits` | `listOf str` | `[ ]` | Whole-unit globs (`*` only wildcard) whose start, stop, restart or reload holds the target. |
+| `nixdeploy.receiver.holdOnStop` | `listOf str` | `[ ]` | Like `holdUnits`, but only a stop or restart holds. |
+| `nixdeploy.receiver.holdWhile` | `nullOr str` | `null` | One command that must exit zero before activation; non-zero means `Held` and no pin. |
+| `nixdeploy.receiver.httpConnections` | `nullOr ints.positive` | `null` | Substituter connection concurrency, written through the adapter's `nixSettings` verb. |
+| `nixdeploy.receiver.downloadBufferSize` | `nullOr ints.positive` | `null` | Substituter download buffer size, written through the adapter's `nixSettings` verb. |
+| `nixdeploy.receiver.nixBinary` | `str` | `${if (config.nix.package or null) != null then config.nix.package else pkgs.nix}/bin/nix` | Absolute `nix` the receiver uses for local queries and `nix show-config`. |
+| `nixdeploy.receiver.reimage` | `nullOr submodule` | `null` | Guarded provider reimage request; only valid on the `nixos` backend. |
+| `nixdeploy.receiver.bootRoleReconcile` | `nullOr submodule` | `null` | Idempotent local boot-role actuator; only valid on system planes (`nixos`, `system-manager`). |
+| `nixdeploy.receiver.hostKey` | `nullOr str` | `null` | Manifest key for this machine instead of the OS hostname. |
+| `nixdeploy.receiver.stateDirectory` | `str` | `"/var/lib/nixdeploy"` | Persistent, service-owned receiver state (rejected targets, reimage debt, converged record). |
+| `nixdeploy.receiver.configFile` | `path`, read-only | rendered JSON in the store | The receiver config transcribed from these options. |
+| `nixdeploy.receiver.configPath` | `str` | `config.nixdeploy.receiver.configFile` | Path passed to `nixdeploy receive -config`. |
+| `nixdeploy.receiver.job` | `attrs`, read-only | derived | The scheduled job: `name`, `description`, `argv`, `intervalSeconds`, `notify`. |
+| `nixdeploy.receiver.interval` | `ints.positive` | `3600` | Seconds between checks when no event channel is configured. |
+| `nixdeploy.receiver.healthGate` | `listOf str` | `[ ]` | Commands that must exit zero after activation; the list is read from the target closure's own shipped config. |
+| `nixdeploy.receiver.retryFailedActivation` | `bool` | `true` | Retry one failed activation before keeping the target pinned. |
 
-**The provisioning registry remains separate.** The scheduled publisher never reads
-`nixdeploy.publisher.provisioning`: signing a static target document does not grant authority
-to replace machines. The receiver-side route is live through `nixdeploy.receiver.reimage` and
-`src/receive.rs`'s `route_over_ceiling`; an off-target recovery controller for a machine that
-cannot run its receiver does not exist yet. The receiver-side command is configured with an
-exact role and receives the role, signed boot artifact and signed image reference as three
-separate arguments. It currently implements only `primary`; requesting `nixrescue` fails
-explicitly without invoking a provider. `imageRef` still has no caller. See
-[`docs/reimage.md`](docs/reimage.md) for that exact boundary.
+`buildLocality` defaults to `"local"` when `backend = "nix-darwin"`, otherwise to
+`"local"` when `class` is non-null and appears in `localBuildClasses`, and to
+`"remote"` in every other case.
 
-## Why the receiver decides
+`nixdeploy.receiver.reimage` is a submodule:
 
-A small machine can be destroyed by activating a large change in place — parallel
-NAR decompression, download buffers, store registration and a mass unit restart
-all peak at once. So a size ceiling is necessary.
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `...reimage.command` | `str` | required | Command receiving role, artifact store path and image reference as three arguments. |
+| `...reimage.role` | `enum [ "primary" "nixrescue" ]` | required | Exact signed boot role to materialise. |
 
-**That ceiling is a fact about the receiver**, and only the receiver knows its own
-store, so only the receiver can size the change: it fetches `.narinfo` metadata for
-the paths it is missing and sums them, without downloading anything. A sender
-cannot do this correctly — it would have to model each machine's store from a
-record kept somewhere else, and that record is wrong precisely when it matters
-(after an unclean run, a garbage collection, or a restore).
+`nixdeploy.receiver.bootRoleReconcile` is a submodule:
 
-The receiver asks the substituters of the machine's own Nix configuration, in order,
-and reads each as a Nix store URL: only `http` and `https` ones are asked, and the
-query Nix itself reads (`?priority=20`, `?trusted=1`) and any fragment are dropped
-before `/<hash>.narinfo` is appended to the path. A failed size check names every
-substituter it tried and why each one failed.
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `...bootRoleReconcile.command` | `str` | required | Idempotent command receiving the exact signed artifact store path. |
+| `...bootRoleReconcile.role` | `enum [ "primary" "nixrescue" ]` | required | Exact signed boot role this machine reconciles. |
 
-When the change is over the ceiling, the receiver **refuses, loudly, with the
-numbers**, and stops there. Refusing is a first-class outcome, not an error. If —
-and only if — its config names a `primary` reimage command and the signed NixOS boot
-role names both an artifact and an image, it durably records the debt before asking the
-provider to replace the machine (see the provisioning boundary above for the separate
-off-target case).
+### `nixdeploy.receiver.plane`
 
-## Holding an activation that would disturb a unit
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `nixdeploy.receiver.plane.name` | `enum` of the four backends, read-only | `config.nixdeploy.backend` | Canonical plane name; schema v3 requires it to equal the backend. |
+| `nixdeploy.receiver.plane.identity` | `nullOr str` | `null` | Plane identity; required for `home-manager` and forbidden for system planes. |
 
-`nixdeploy.receiver.holdUnits` is a list of globs (`*` is the only wildcard) over whole unit
-names, and `holdOnStop` is a second list for parents such as `*.slice` and `*.target`, where
-only a stop or restart holds (stopping `system.slice` takes every unit in it down; starting a
-slice disturbs nothing). When either is non-empty and the backend supplies
-`activation.preflight` (NixOS: the closure's own `switch-to-configuration dry-activate`), the
-receiver asks what the switch would stop, restart, start or reload before activating
-anything. If a reported unit matches and no allow pattern releases it, the run ends as `Held`
-and the machine is untouched.
+### `nixdeploy.receiver.manifest`
 
-A held target is released by a SIGNED exemption, never by a machine-local override:
-`nixdeploy promote ... --allow-units HOST/PLANE=GLOB[,GLOB...]` (repeatable) writes
-`allowUnits` into that plane's entry of the deployment set before it is signed. It belongs to
-exactly that artifact (a later release built without it does not inherit it for another
-closure), changes the set's identity, and is omitted when empty so every existing set keeps its
-bytes. The receiver releases only the listed units; the rest of the report is still judged.
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `nixdeploy.receiver.manifest.url` | `str` | required | Where the receiver fetches the signed manifest or release envelope. |
+| `nixdeploy.receiver.manifest.publicKey` | `str` | required | Key used to verify the signature before any named path is fetched. |
 
-Nothing is pinned: the next tick asks again, so a hold clears itself once the unit is no
-longer in transition. Both lists empty skips the preflight entirely, and a backend that declares
-no preflight never holds because it cannot predict. A preflight that cannot run is
-`Held` with reason `preflightUnavailable`, never a silent activation -- protecting a unit is
-worth nothing if a broken probe is read as "nothing would be disturbed".
+### `nixdeploy.receiver.activation`
 
-## Pull is the floor
+These options are contributed by the backend adapter. An operator may override
+the defaults; the adapter applies the effective values.
 
-Every managed machine converges on its own from the manifest, on its own timer,
-with no publisher in the loop. That is the whole delivery guarantee, and the
-timer is the only *mechanism* this repo requires: there is no push mechanism in
-the sense of "a sender that must reach the machine". A push, if an operator
-builds one, can only ever be a request to *check now* — it makes convergence
-prompt, and if it fails nothing is lost, because the machine was going to
-converge anyway.
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `nixdeploy.receiver.activation` | `submodule` | contributed by the adapter | The complete set of backend-dependent activation verbs. |
+| `...activation.activate` | `str` | required | Command that makes the machine become the given closure. |
+| `...activation.currentPath` | `str` | required | Command printing the store path the machine is running now. |
+| `...activation.rollback` | `nullOr str` | `null` | Command returning the machine to the exact previous closure; `null` means rollback is unavailable. |
+| `...activation.preflight` | `nullOr str` | `null` | Side-effect-free dry-activation command; `null` means the backend cannot predict unit changes. |
+| `...activation.schedule` | `function → attrs` | supplied by adapter | Turns the receiver job into the backend's periodic unit. |
+| `...activation.nixSettings` | `function → attrs` | supplied by adapter | Applies the two memory knobs to the machine's Nix configuration. |
 
-That is also exactly what the optional event channel is (`nixdeploy notify` +
-`nixdeploy watch`, `receiver.notify.url`): a long-lived subscription that
-tells a machine *when* to check, never *what* to run. The event carries a signed
-pointer and no authority; the run it triggers fetches and verifies the pointer
-itself. A subscription that ends is followed by one such read and an exponential
-backoff (1 s .. 60 s), so a node whose notifier is gone still converges — just
-later. What the channel removes is the steady-state poll: a fleet of 1000 no
-longer asks "anything new?" 1000 times a minute. See
-[`docs/event-channel.md`](docs/event-channel.md).
+### `nixdeploy.receiver.metrics`, `report`, `notify`
 
-This is deliberate. A delivery system that depends on reaching a machine cannot
-deliver the fix for the thing that made the machine unreachable — and network
-configuration is itself something you deliver. Pull inverts that dependency. It
-also means machine count costs the publisher nothing.
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `nixdeploy.receiver.metrics.textfile` | `nullOr path` | `null` | Prometheus textfile-collector path written after every run. |
+| `nixdeploy.receiver.metrics.pushUrl` | `nullOr str` | `null` | URL the same exposition text is POSTed to. |
+| `nixdeploy.receiver.report.url` | `nullOr str` | `null` | Base URL for one JSON run report at `<url>/<host>/<plane>.json`. |
+| `nixdeploy.receiver.report.tokenFile` | `nullOr str` | `null` | File holding the bearer token for reports. |
+| `nixdeploy.receiver.notify.url` | `nullOr str` | `null` | SSE endpoint; when set, `nixdeploy watch` replaces the timer. |
 
-## An unchanged target costs one signed fetch
+### `nixdeploy.publisher`
 
-A timer tick is not automatically a full check. The receiver records, with the target it last
-proved, a `sha256:` digest of the signed plane entry it acted on — target closure, boot roles,
-backend, identity and released unit globs — plus the digest of its rendered config, the
-machine's boot ID and, once the deferred boot-role actuator has run, that the boot target is
-settled. Every later tick fetches the publication pointer, verifies its signature and selects
-this plane (a few milliseconds), then compares that entry digest. If the entry and the record's
-local facts still agree with the current path, the run ends `AlreadyCurrent` without the
-compatibility query, the health gate, boot reconciliation or the delta machinery: none of them
-can have a different answer while the signed entry this machine acts on is unchanged.
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `nixdeploy.publisher.enable` | `bool` | `false` | Enable the scheduled manifest publisher on this machine. |
+| `nixdeploy.publisher.package` | `package` | `pkgs.callPackage ../package.nix { }` | Package providing `nixdeploy publish`. |
+| `nixdeploy.publisher.targetsFile` | `str` | required | Immutable store file holding the candidate host/plane target tree. |
+| `nixdeploy.publisher.revision` | `str` | required | Non-empty source/build revision recorded in the manifest. |
+| `nixdeploy.publisher.signingKeyFile` | `str` | required | Runtime path below `/run` to the ed25519 signing key. |
+| `nixdeploy.publisher.manifestOutput` | `str` | `"/var/lib/nixdeploy-publisher/manifest.json"` | Manifest output path; its detached signature is written beside it as `<path>.sig`. |
+| `nixdeploy.publisher.baseManifest` | `nullOr str` | `null` | Complete existing manifest to merge a partial publication into. |
+| `nixdeploy.publisher.interval` | `ints.positive` | `3600` | Publication cadence in seconds. |
+| `nixdeploy.publisher.job` | `attrs`, read-only | derived | Structured publisher job passed to the adapter's scheduling verb. |
+| `nixdeploy.publisher.schedule` | `function → attrs`, internal | supplied by adapter | Turns `publisher.job` into a scheduled platform unit. |
+| `nixdeploy.publisher.provisioning` | `attrsOf submodule` | `{ }` | Named provider adapters; no component calls this registry yet. |
 
-The key is the signed plane entry, not the whole document. A fleet publication changes the
-deployment-set id, the source revision and other hosts' entries even when this machine's target
-does not move; treating those as a change would put every host back on the full path for every
-publication. The signature is still checked on every tick, so nothing the fast path skips can be
-influenced by an unauthenticated party.
+### `nixdeploy.publisher.select`
 
-An HTTP validator is deliberately not used. An `ETag` is derived from the origin's mtime and
-size (and the CDN in front of `boot.corbet.ch` answers a conditional request with 200, not 304),
-so two publications in the same second with the same length can share one; a fast path built on
-it would silently skip a real publication. Comparing a digest of what was actually signed cannot.
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `nixdeploy.publisher.select.hosts` | `listOf str` | `[ ]` | Host filter, passed as repeatable `--host`. |
+| `nixdeploy.publisher.select.planes` | `listOf (enum [ "nixos" "system-manager" "home-manager" "nix-darwin" ])` | `[ ]` | Plane filter, passed as repeatable `--plane`; intersects with the host filter. |
 
-Nothing is skipped that could have changed: a changed signed entry (including a changed boot
-artifact), a reboot, a changed receiver config, a current path that drifted (a manual rollback),
-an outstanding rejected-target pin or reimage debt all fall through to the full pipeline — and
-the target is already verified, so a real new publication still converges on the next tick with
-no extra request. The one semantic consequence is deliberate: while the signed entry is
-unchanged the per-tick health probe is not re-run. Its last passing result is exactly what the
-record means, and a health failure after convergence is the monitoring system's business, not a
-reason to re-verify an immutable target every minute.
+### `nixdeploy.publisher.provisioning.<name>`
 
-## Outcomes are typed
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `...provisioning.<name>.reimage` | `str` | required | Command receiving role, artifact store path and image reference. |
+| `...provisioning.<name>.imageRef` | `nullOr str` | `null` | Command printing the provider's current image reference; reserved and currently uncalled. |
 
-Every run of the receiver ends in exactly one of:
+### `nixdeploy.nixos`
 
-```
-Converged { from, to }     — activation exited zero, health passed, exact path confirmed
-AlreadyCurrent { rev }     — no activation needed; exact path and health confirmed
-Refused { reason, bytes, ceiling }
-                           — safe, deliberate, and NOT a failure
-Held { units, reason }     — activation declined because it would disturb a protected unit
-                           — safe, deliberate, and NOT a failure
-Failed { stage, detail }   — something broke; says which stage
-Reimaged { role, artifact, image }
-                           — provider accepted an exact replacement request
-```
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `nixdeploy.nixos.tolerateFailedUnits` | `listOf str` | `[ ]` | Extended regexes for unit names whose failure must not fail a status-4 NixOS switch. |
 
-"Did nothing" and "succeeded" are different values. A run that delivers to no one
-cannot report success, because there is no outcome that means that.
-`Failed { stage: rejectedTarget }` is the persistent, typed answer for a signed immutable
-target that a prior run partially activated or failed to health-accept. It is pinned before
-rollback, so even an incomplete rollback stays loud without repeating the dangerous activation.
+### Validation
 
-## Non-goals
+The modules refuse, at evaluation time, among others: an enabled receiver with
+no manifest URL when `buildLocality = "remote"`; a `home-manager` receiver
+without a plane identity, or a system plane with one; a `nix-darwin` receiver
+that is not `buildLocality = "local"`; a ceiling without a declared provider;
+`receiver.reimage` outside the `nixos` backend; `bootRoleReconcile` on a user
+plane; a publisher with an empty revision, a mutable `targetsFile`, a signing key
+outside `/run`, or output outside `/var/lib/nixdeploy-publisher`; and a partial
+publisher selection without `baseManifest` (or a full replacement with one).
 
-- **Not a builder.** It never evaluates Nix. Evaluation is the expensive step that
-  happens *before* any cache can help, and pushing it onto a small machine is the
-  failure this repo exists to prevent.
-- **Not a cloud provisioner.** It asks a provider adapter to reimage a machine; it
-  does not create, size, bill or destroy infrastructure.
-- **Not a CI system.** It has no opinion about what triggers a build.
-- **Not a monitoring stack.** It reports its own outcomes and stops there.
-- **Not an operator's policy.** Ceilings, cadences, health gates and host
-  classes are inputs. This repo ships no defaults that encode one deployment's taste.
+## Commands
 
-## Reading a sibling by name
+| Command | Purpose |
+|---|---|
+| `nixdeploy receive [-config PATH]` | Run the receiver pipeline once and print one JSON outcome. |
+| `nixdeploy publish --targets FILE --revision REV --signing-key-file FILE --out FILE` | Render, sign and atomically write a schema-v3 manifest and its detached `.sig`. |
+| `nixdeploy promote --targets FILE --origin DIR --expected-base ID\|none --signing-key-file FILE --request-id ID --result FILE` | Compose and promote a signed schema-v4 deployment set; `--rings FILE --reports DIR` selects staged delivery. |
+| `nixdeploy rollout advance\|resume\|abort\|status\|ingest ...` | Drive, resume, end, inspect or feed a staged rollout. |
+| `nixdeploy recover --origin DIR --signing-key-file FILE` | Restore stable-channel bytes from the signed immutable journal. |
+| `nixdeploy notify --dir DIR [--file stable.json] [--listen ADDR] ...` | Serve the signed channel as Server-Sent Events; read-only and holds no key. |
+| `nixdeploy watch -config PATH` | Hold an event subscription and run the receive pipeline on each event. |
+| `nixdeploy verify-release --release FILE --public-key KEY` | Verify a signed schema-v4 release and print the store roots it names. |
 
-Where this module needs facts about a machine — its backend, provider and
-capability class — it reads them defensively from a sibling namespace by name
-rather than taking a flake input, the same convention used elsewhere in this
-family. Facts belong to whoever declares them; this repo only consumes them and
-derives its own knobs.
+The receiver accepts both the schema-v3 manifest (JSON body plus detached
+signature) and the schema-v4 signed envelope. `receive` exit codes are
+`0` converged, `1` already current, `2` reimaged, `3` refused, `4` failed and
+`5` held; only `4` is a failure. `64` is `EX_USAGE`.
+
+## Behaviour notes
+
+- **Pull is the floor.** Each machine converges from the signed pointer on its
+  own timer, or from the optional event channel, which only tells it *when* to
+  check. A lost subscription is followed by one read and an exponential backoff
+  (1 s to 60 s).
+- **The receiver sizes the change.** It queries `.narinfo` metadata for missing
+  paths against the machine's own configured substituters and sums `NarSize`.
+  A size at or below the ceiling is in place; above it the receiver refuses,
+  records reimage debt (`reimage-owed-<plane>.json`, mode `0600`) and may call
+  the configured `receiver.reimage` command.
+- **Fetch failures do not pin.** The receiver realises the exact signed target
+  before any hold check or actuator; a failed realisation ends at stage
+  `realize` with nothing activated and nothing pinned.
+- **Health is judged by the target's own gate.** Each adapter links the rendered
+  receiver config into the closure (`nixdeploy-receiver.json`;
+  `bin/nixdeploy-receiver.json` on system-manager), and the receiver reads
+  `healthGate` from there.
+- **Rejected targets are pinned.** A target that partially activated or failed
+  its health gate is recorded as `rejected-target-<plane>.json` (mode `0600`)
+  before rollback and is not re-activated on later ticks.
+- **Publication shapes.** `publish` writes schema-v3 manifests; `promote` writes
+  schema-v4 deployment sets whose ID is a digest over the exact composition and
+  provenance. `recover` restores the stable channel from the signed journal.
+- **Privileges.** The system receiver runs as UID 0 with
+  `StateDirectory=nixdeploy`, `CacheDirectory=nixdeploy` and
+  `RuntimeDirectory=nixdeploy` (`HOME=/var/lib/nixdeploy`,
+  `XDG_CACHE_HOME=/var/cache/nixdeploy`). The publisher runs unprivileged:
+  `nixdeploy-publisher` on NixOS, `DynamicUser` on system-manager, with the
+  signing key supplied as a systemd credential. The Home Manager receiver runs
+  in the declared user's service manager and keeps state under that user's XDG
+  roots.
+
+## Checks and tests
+
+`nix flake check` builds `checks.<system>`:
+
+| Check | Verifies |
+|---|---|
+| `eval-tests` | The option surface's assertions and derived values, module emission under all four backends, and the two pure libraries. It is a no-op placeholder on non-Linux systems. |
+| `tolerate-failed-units` | The status-4 switch judgement against a fake `systemctl`, a snapshot of user managers, and real `switch-to-configuration-ng` user-activation output. Linux only; a no-op elsewhere. |
+| `user-managers` | The user-manager switch/snapshot wrapper: exit status, live stderr, snapshot contents, and behaviour without a writable log. Linux only; a no-op elsewhere. |
+| `home-manager-foreign-nix-path` | A Home Manager activation succeeds in finding the configured `nixBinary`'s tools when the user manager's `PATH` contains no Nix. |
+| `system-manager-remote-realization` | The system-manager adapter substitutes an absent signed target with builders disabled and then registers and activates it inside a synthetic root. Linux only; a no-op elsewhere. |
+
+`eval-tests` is assembled from `checks/assertions.nix`, `checks/emission.nix`
+and `checks/lib.nix`. The first evaluates a real NixOS configuration to enforce
+assertions and to read derived options. The second composes the real adapters
+and asserts the produced units, rendered config, Nix settings and closure links
+under all four backends (the NixOS and Home Manager cases also use their real
+evaluators). The third exercises `lib/delta.nix` and `lib/manifest.nix` as pure
+values.
+
+The Rust test suite is run by Cargo. `package.nix` builds with
+`rustPlatform.buildRustPackage`, whose default `checkPhase` runs `cargo test`;
+this covers the unit tests in `src/` and the integration tests in `tests/it`
+(`outcome_test`, `pipeline_test`, `release_system_test`, `rings_test`). The
+repository's CI selects Nix checks through `.ci/ccid.toml`.
+
+## Documentation
+
+- [`docs/design.md`](docs/design.md) — design constraints and the pull model.
+- [`docs/release-system.md`](docs/release-system.md) — the schema-v4 deployment
+  set, signing envelope, promotion transaction and recovery.
+- [`docs/publisher.md`](docs/publisher.md) — the scheduled schema-v3 publisher.
+- [`docs/reimage.md`](docs/reimage.md) — signed boot roles and the reimage
+  boundary.
+- [`docs/rings.md`](docs/rings.md) — staged rollout.
+- [`docs/event-channel.md`](docs/event-channel.md) — `notify` and `watch`.
+- [`modules/adapters/README.md`](modules/adapters/README.md) — the activation
+  and provisioning registries.
