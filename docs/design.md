@@ -112,7 +112,7 @@ The health gate that judges a closure is the closure's own. The receiver process
 switch was started by the previous generation's unit with that generation's config, so its
 `healthGate` describes the old machine: a target that removes a gated service (and the probe
 with it) would fail the old probe, roll back and stay pinned, and no such change could ever
-land by publication (the e2-micro, 2026-11-15, removing cal.com). Every backend adapter
+land by publication (a small node removing one of its gated services). Every backend adapter
 therefore links the rendered receiver config into the closure it builds, at one fixed place
 (`nixdeploy-receiver.json` at the top, `bin/nixdeploy-receiver.json` on system-manager), and
 the receiver reads the gate from there: for a new target once it is realized and before

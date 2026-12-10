@@ -3,8 +3,8 @@
 # machine's state both show that nothing but tolerated job instances and vanished user managers failed. Otherwise exit 1,
 # and the activation is a failure (rollback, then the receiver's one retry).
 #
-# What a status 4 may consist of, and nothing else (EN1 2026-11-05: tolerated job instances; NL1 2026-11-05 after RV1's
-# review: user managers that went away during the switch, and the log as the second proof):
+# What a status 4 may consist of, and nothing else (tolerated job instances; user managers that went away during the
+# switch; and the log as the second proof):
 #   1. failure lines of the switch's stderr (`Failed `, `Unable `, `warning: `, `Error`, `error`, `Caused by`), by POSITION:
 #      a. inside the block of a FAILED user activation (from "reloading user units for <name>..." to "warning: user
 #         activation for <name> failed"; whatever that user's child printed: "Error: Failed to open dbus connection",
@@ -20,7 +20,7 @@
 #      unit): an unexplained status 4 is a failure.
 # An empty <ERE> tolerates no unit. A missing or empty log is no proof: refused. Every question to systemd must be
 # answered: a `list-units --failed` or `show` that fails, a `show` without its ActiveState line, and a snapshot without
-# its completion line (user-managers.nix) refuse, never read as "nothing failed" or "the manager is gone" (RV1 review 2).
+# its completion line (user-managers.nix) refuse, never read as "nothing failed" or "the manager is gone".
 # NIXDEPLOY_SYSTEMCTL and NIXDEPLOY_ID override systemctl and id (tests).
 { pkgs }:
 pkgs.writeShellScript "nixdeploy-nixos-tolerate-failed-units" ''

@@ -555,9 +555,8 @@ fn read_shipped_config(backend: Backend, target: &str) -> Result<Option<String>,
 /// The health gate the closure `target` ships for this plane: the `healthGate` of its own
 /// rendered receiver config, never this process's. The process running now was started by the
 /// PREVIOUS generation's unit with that generation's config; judging a new closure by that
-/// gate rejects every target that removes or renames a gated service (the e2-micro on
-/// 2026-11-15: a target removing cal.com failed the old gate's cal.com probes, rolled back and
-/// stayed pinned). The gate's commands are store paths inside the target's own closure, so
+/// gate rejects every target that removes or renames a gated service (a target
+/// removing one service failed the old gate's probes for it, rolled back and stayed pinned). The gate's commands are store paths inside the target's own closure, so
 /// they are present once the target is realized and mean the same thing before and after the
 /// switch.
 ///
@@ -1192,11 +1191,11 @@ fn rejection_outcome(
 }
 
 /// The pause before the one retry of a failed activation. A switch can fail for a reason that is
-/// gone a moment later: on 2026-11-05 a root ssh session on a Vultr node ended during a switch,
+/// gone a moment later: a root ssh session ended during a switch,
 /// logind stopped user@0 (it waits `UserStopDelaySec`, 10 s by default, after the last session)
-/// while switch-to-configuration was reloading that user's units, and the switch exited 4; srv
-/// lost a good target to another transient failure the same morning. Both targets were pinned for
-/// good on that one failure. 30 s outlasts such a stop, and the rollback runs before it as well.
+/// while switch-to-configuration was reloading that user's units, and the switch exited 4; other
+/// good targets were lost to transient failures of the same kind. Each was pinned for good on
+/// that one failure. 30 s outlasts such a stop, and the rollback runs before it as well.
 pub const ACTIVATION_RETRY_PAUSE: Duration = Duration::from_secs(30);
 
 /// One run of the activation command, classified for `activate_with_retry`.
@@ -1885,7 +1884,7 @@ fn converge_following(
     // actuator). Without this step the actuator's own `nix-env --set` / `nix-store --realise`
     // did the substitution, so a truncated NAR or an unreachable cache made the actuator exit
     // non-zero and the receiver treated a network error as a failed activation: it pinned the
-    // target and then refused it on every later tick (Elitebook, 2026-11-10). A failure here
+    // target and then refused it on every later tick. A failure here
     // changed nothing on the machine, so there is nothing to roll back and nothing to pin;
     // the next tick simply tries again.
     if let Err(detail) = env.realize(cfg, &target.store_path) {

@@ -207,9 +207,8 @@ pub enum Stage {
     /// the network or the cache, not about the closure, and it can be gone on the next
     /// tick. Only a failed activation or a failed health gate pins a target
     /// (`RejectedTarget`); a pin written for a transient fetch error would stop the
-    /// machine from ever receiving the target it could not download once (the Elitebook
-    /// on 2026-11-10: five truncated downloads of one NAR pinned a Home Manager target
-    /// for hours).
+    /// machine from ever receiving the target it could not download once (five
+    /// truncated downloads of one NAR once pinned a Home Manager target for hours).
     Realize,
     /// A refusal was routed to a reimage and the reimage could not be asked for: the
     /// configured command could not be spawned, it exited non-zero, the selected signed role

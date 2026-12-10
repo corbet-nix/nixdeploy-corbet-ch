@@ -1,6 +1,6 @@
 # The switch-to-configuration run of the nixos adapter, with what a status 4 is judged by afterwards
 # (tolerate-failed-units.nix): the switch's stderr in a file, and the user managers that ran before it. The case behind it
-# (2026-11-05, Vultr): a root ssh session ended, logind stopped user@0 while switch-to-configuration was "reloading user
+# (an earlier failure on a small cloud node): a root ssh session ended, logind stopped user@0 while switch-to-configuration was "reloading user
 # units for root", the child could not reach /run/user/0/bus, "warning: user activation for root failed", status 4; the
 # system's activation was complete, and a manager that starts again reads the new configuration by itself.
 #

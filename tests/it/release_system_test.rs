@@ -62,7 +62,7 @@ fn artifact(path: &str, byte: u8, revision_digit: char) -> Artifact {
                 lock_digest: format!("sha256:{}", format!("{:02x}", byte).repeat(32)),
             },
             builder: BuilderProvenance {
-                id: "corbet-builder/x86_64-linux".to_string(),
+                id: "builder-a/x86_64-linux".to_string(),
                 nix_version: "nix (Determinate Nix 3.22.0) 2.35.1".to_string(),
                 store_version: "2.35.1".to_string(),
             },

@@ -271,8 +271,8 @@ impl NarinfoSource for HttpNarinfoSource {
 ///
 /// A substituter in `nix.conf` is a Nix store URL, not a bare directory: Nix itself reads
 /// its query parameters (`?priority=20`, `?trusted=1`, `?compression=zstd`, ...) as store
-/// settings, and the fleet's mirrored hosts list `https://nix.cache.corbet.ch/fleet?priority=20`
-/// first (`lib/nix-cache-endpoints.nix`). Appending `/<hash>.narinfo` to that string verbatim
+/// settings, and a mirrored host may list `https://cache.example.org/fleet?priority=20`
+/// first. Appending `/<hash>.narinfo` to that string verbatim
 /// asks for `.../fleet?priority=20/<hash>.narinfo` -- a path no cache serves -- so every
 /// narinfo fetch 404ed and a receiver whose closure was not already local could never size
 /// its delta, and therefore never converge. The base is parsed as a URL instead: its query and
@@ -530,10 +530,10 @@ mod tests {
 
     #[test]
     fn narinfo_url_drops_the_nix_query_of_the_substituter() {
-        // The exact string a mirrored host lists first (lib/nix-cache-endpoints.nix).
+        // The shape of the string a mirrored host lists first.
         assert_eq!(
-            narinfo_url("https://nix.cache.corbet.ch/fleet?priority=20", HASH).unwrap(),
-            format!("https://nix.cache.corbet.ch/fleet/{HASH}.narinfo")
+            narinfo_url("https://cache.example.org/fleet?priority=20", HASH).unwrap(),
+            format!("https://cache.example.org/fleet/{HASH}.narinfo")
         );
         assert_eq!(
             narinfo_url(

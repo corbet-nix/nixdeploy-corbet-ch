@@ -3,7 +3,7 @@
 # that refuses connections (the state of /run/user/<uid>/bus while logind stops that manager); the parent's lines around it
 # and the system lines are the strings ng prints (main.rs: "reloading user units for <name>...", "warning: user activation
 # for <name> failed", "restarting sysinit-reactivation.target", "Failed to <verb> <unit>[: err]", "warning: the following
-# units failed: a, b"). A switch output no real ng prints proves nothing (RV1, 2026-11-05).
+# units failed: a, b"). A switch output no real ng prints proves nothing.
 { pkgs, ... }:
 let
   tolerate = import ../modules/adapters/tolerate-failed-units.nix { inherit pkgs; };
@@ -52,7 +52,7 @@ pkgs.runCommand "nixdeploy-tolerate-failed-units" { } ''
   ok() { ${tolerate} "''${2-$re}" "$log" "$snap" 2>/dev/null || fail "$1"; }
   no() { ! ${tolerate} "''${2-$re}" "$log" "$snap" 2>/dev/null || fail "$1"; }
 
-  # tolerated job instances (EN1's cases, now with the switch's report as well)
+  # tolerated job instances (with the switch's report as well)
   reset; { head_; tail_; echo "warning: the following units failed: $a"; } > "$log"; failed "$a"
   ok "a failed tolerated instance, reported and failed"
   ${tolerate} "$re" "$log" "$snap" 2> said
@@ -109,7 +109,7 @@ pkgs.runCommand "nixdeploy-tolerate-failed-units" { } ''
   printf '%s\n' 'user@0.service aaaa' 'user@1000.service dddd' complete > "$snap"; manager 1000 active dddd
   no "root gone but alice's manager still the same"
   manager 1000 inactive ""; ok "both managers gone"
-  # systemd that does not answer is never read as "nothing failed" or "the manager is gone" (RV1 review 2)
+  # systemd that does not answer is never read as "nothing failed" or "the manager is gone"
   printf '%s\n' 'user@0.service aaaa' complete > "$snap"; { head_; block root failed; tail_; } > "$log"
   manager 0 active aaaa
   FAKE_BROKEN=show no "the same manager, but systemctl show fails"

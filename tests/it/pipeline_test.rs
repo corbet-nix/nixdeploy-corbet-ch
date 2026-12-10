@@ -538,7 +538,7 @@ impl Fixture {
         (config, receiver_state, attempts)
     }
 
-    /// The e2-micro's shape (2026-11-15): the running generation runs a service (`service`, a
+    /// A node removing a gated service: the running generation runs a service (`service`, a
     /// marker file present while it runs) and its health gate probes it. Activating the target
     /// removes the service; rolling back restores the old closure and the service. Every
     /// activation is counted. Returns (config, receiver state, activation attempts, the running
@@ -896,7 +896,7 @@ fn sh(body: &str) -> String {
 // Tests
 // ---------------------------------------------------------------------------------------
 
-/// The Elitebook incident (2026-11-10): five truncated downloads of one NAR made the Home
+/// A laptop that once received five truncated downloads of one NAR: they made the Home
 /// Manager actuator exit non-zero, which the receiver treated as a failed activation and pinned
 /// the target for good. A fetch failure is not a verdict on the closure: it must end the run
 /// before any actuator, leave no pin, and let the next tick fetch again.
@@ -2111,8 +2111,8 @@ fn a_health_rejected_immutable_target_is_rolled_back_once_and_never_activated_ag
 // A target is judged by the health gate it ships, never by the running generation's
 // ---------------------------------------------------------------------------------------
 
-/// The e2-micro on 2026-11-15: the running gate required cal.com; the published target removed
-/// cal.com and the gate's cal.com probes with it. Judged by the RUNNING gate it activated, failed
+/// The running gate required a service; the published target removed
+/// that service and the gate's probes for it. Judged by the RUNNING gate it activated, failed
 /// after 240 s, rolled back and stayed pinned, so no commit removing a gated service could ever
 /// land. Judged by the gate it ships, it converges.
 #[test]
@@ -2444,7 +2444,7 @@ fn over_the_ceiling_with_no_reimage_command_refuses_and_stops() {
 
 #[test]
 fn a_stop_of_system_slice_holds_the_target_but_a_start_of_a_slice_does_not() {
-    // The dry-activate line of a system.slice drop-in on the Frankfurt nodes: it would have taken k3s down.
+    // The dry-activate line of a system.slice drop-in on a node running a cluster: it would have taken the cluster down.
     let fixture = Fixture::new("hold-slice", None);
     let config = fixture.hold_config_stop(
         &[],

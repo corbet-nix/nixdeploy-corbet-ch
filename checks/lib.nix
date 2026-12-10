@@ -227,7 +227,7 @@ in
   (check "lib/manifest/check-requires-a-revision-and-an-ISO-8601-UTC-builtAt"
     (manifestSchema.check (validManifest // { revision = ""; }) != [ ]
       && manifestSchema.check (builtins.removeAttrs validManifest [ "revision" ]) != [ ]
-      && manifestSchema.check (validManifest // { builtAt = "2026-08-03"; }) != [ ]
+      && manifestSchema.check (validManifest // { builtAt = "2020-01-01"; }) != [ ]
       && manifestSchema.check (validManifest // { builtAt = "2026-08-03T12:00:00+02:00"; }) != [ ]
       && manifestSchema.check (validManifest // { builtAt = "2026-08-03T12:00:00Z"; }) == [ ])
     "expected an empty/absent revision and a non-UTC or date-only builtAt to be refused, and a real UTC timestamp to pass")
