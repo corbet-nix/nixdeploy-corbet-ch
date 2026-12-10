@@ -138,7 +138,7 @@ A standalone Home Manager configuration composes
 | `nixdeploy.receiver.reimage` | `nullOr submodule` | `null` | Guarded provider reimage request; only valid on the `nixos` backend. |
 | `nixdeploy.receiver.bootRoleReconcile` | `nullOr submodule` | `null` | Idempotent local boot-role actuator; only valid on system planes (`nixos`, `system-manager`). |
 | `nixdeploy.receiver.hostKey` | `nullOr str` | `null` | Manifest key for this machine instead of the OS hostname. |
-| `nixdeploy.receiver.stateDirectory` | `str` | `"/var/lib/nixdeploy"` | Persistent, service-owned receiver state (rejected targets, reimage debt, converged record). |
+| `nixdeploy.receiver.stateDirectory` | `str` | `"/var/lib/nixdeploy"` | Persistent, service-owned receiver state (rejected targets, reimage debt, converged record, landing file). `converged-<plane>.json` is rewritten by every run (its `recordedAt` is the liveness signal); `landed-<plane>.json` holds the plane, target and source revision and is rewritten only when they change, so a path unit on it fires once per landing. |
 | `nixdeploy.receiver.configFile` | `path`, read-only | rendered JSON in the store | The receiver config transcribed from these options. |
 | `nixdeploy.receiver.configPath` | `str` | `config.nixdeploy.receiver.configFile` | Path passed to `nixdeploy receive -config`. |
 | `nixdeploy.receiver.job` | `attrs`, read-only | derived | The scheduled job: `name`, `description`, `argv`, `intervalSeconds`, `notify`. |

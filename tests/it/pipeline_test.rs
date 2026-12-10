@@ -1837,6 +1837,114 @@ fn a_record_from_before_the_fast_path_forces_one_full_check() {
     );
 }
 
+/// `converged-nixos.json` is rewritten by every run (its `recordedAt` is the liveness series), so a
+/// systemd path unit that must start when a revision LANDS watches `landed-nixos.json` instead:
+/// two runs with the same revision write it once; a new revision, and a new target, write it once each.
+#[test]
+fn the_landing_file_is_written_only_when_the_target_or_the_revision_changes() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new("landed-event", None);
+    let config = fixture.config(None, None, false);
+    let mut env = fixture.env(None);
+    let state = fixture.dir.join("receiver-state");
+    let landed = state.join("landed-nixos.json");
+    let converged = state.join("converged-nixos.json");
+    let identity = |path: &Path| {
+        let meta = fs::metadata(path).expect("stat");
+        (
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    };
+    let content = |path: &Path| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).expect("read")).expect("parse")
+    };
+
+    // the first landing writes it: plane, target, revision, nothing that moves on every run
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    let first = content(&landed);
+    assert_eq!(first["plane"], "nixos");
+    assert_eq!(first["target"], NEW_PATH);
+    assert_eq!(first["sourceRevision"], "rev-1");
+    assert!(
+        first.get("recordedAt").is_none() && first.get("verified").is_none(),
+        "{first}"
+    );
+    assert_eq!(
+        fs::metadata(&landed).expect("stat").permissions().mode() & 0o7777,
+        0o644
+    );
+    let after_first = identity(&landed);
+    let record_first = identity(&converged);
+
+    // two more runs with the same revision: the record is rewritten each time, the event file is not
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(matches!(
+            nixdeploy::receive::run_with(&config, &env),
+            Outcome::AlreadyCurrent { .. }
+        ));
+    }
+    assert_ne!(
+        identity(&converged),
+        record_first,
+        "the record is rewritten by every run"
+    );
+    assert_eq!(
+        identity(&landed),
+        after_first,
+        "two runs with the same revision must write the landing file once"
+    );
+
+    // a new publication naming the same closure moves the revision: one write
+    republish(&fixture.dir, &fixture.manifest, NEW_PATH);
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::AlreadyCurrent { .. }
+    ));
+    assert_eq!(content(&landed)["sourceRevision"], "rev-2");
+    assert_eq!(content(&landed)["target"], NEW_PATH);
+    let after_second = identity(&landed);
+    assert_ne!(after_second, after_first, "a new revision is one write");
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::AlreadyCurrent { .. }
+    ));
+    assert_eq!(
+        identity(&landed),
+        after_second,
+        "the same revision again writes nothing"
+    );
+
+    // a new target: one more write
+    republish(&fixture.dir, &fixture.manifest, OTHER_PATH);
+    env.present.insert(NEW_PATH.to_string());
+    env.present.insert(OTHER_PATH.to_string());
+    assert!(matches!(
+        nixdeploy::receive::run_with(&config, &env),
+        Outcome::Converged { .. }
+    ));
+    assert_eq!(content(&landed)["target"], OTHER_PATH);
+    assert_ne!(identity(&landed), after_second, "a new target is one write");
+
+    // nothing else is left in the state directory by it
+    let leftovers: Vec<_> = fs::read_dir(&state)
+        .expect("list")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with('.') || name.ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary files stayed behind: {leftovers:?}"
+    );
+}
+
 #[test]
 fn a_refused_run_records_no_converged_revision() {
     let fixture = Fixture::new("refused-no-record", None);

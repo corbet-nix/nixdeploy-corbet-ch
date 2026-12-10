@@ -771,6 +771,60 @@ fn converged_path(cfg: &ReceiverConfig) -> PathBuf {
         .join(format!("converged-{}.json", cfg.plane.name))
 }
 
+/// The path of the landing event file of this plane, `landed-<plane>.json`, beside the converged
+/// record. See [`LandedState`].
+fn landed_path(cfg: &ReceiverConfig) -> PathBuf {
+    cfg.state_directory
+        .join(format!("landed-{}.json", cfg.plane.name))
+}
+
+const LANDED_STATE_VERSION: u32 = 1;
+
+/// What changed when this plane LANDED something: the plane, the target and the source revision.
+/// Nothing that moves on every run (`recordedAt`, the verification block, a retry note).
+///
+/// `converged-<plane>.json` is rewritten on every run on purpose (its `recordedAt` is the
+/// liveness series, and the metrics path unit follows it), so a unit that must start when a
+/// revision LANDS cannot watch it: it would fire on every run. This file is written only when
+/// its content differs (write to a temporary file, compare, rename), so a path unit on it fires
+/// exactly when the target or the source revision of this plane changes. Its content is the
+/// event, not the authority: the facts (and the removal of a record that cannot be refreshed)
+/// stay with `converged-<plane>.json`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LandedState {
+    version: u32,
+    plane: String,
+    target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_revision: Option<String>,
+}
+
+/// Writes the landing event file when the target or the source revision differs from what it
+/// holds. Reporting only, like the record: a failure is printed and the run's outcome is unchanged.
+fn record_landed(cfg: &ReceiverConfig, state: &ConvergedState) {
+    let path = landed_path(cfg);
+    let landed = LandedState {
+        version: LANDED_STATE_VERSION,
+        plane: state.plane.clone(),
+        target: state.target.clone(),
+        source_revision: state.source_revision.clone(),
+    };
+    let written = serde_json::to_vec_pretty(&landed)
+        .map_err(|e| format!("serializing landed state: {}", e))
+        .and_then(|mut bytes| {
+            bytes.push(b'\n');
+            atomicfile::write_atomic_if_changed(&path, &bytes, 0o644)
+        });
+    if let Err(error) = written {
+        eprintln!(
+            "nixdeploy: recording {}: {} -- the run's outcome is unchanged",
+            path.display(),
+            error
+        );
+    }
+}
+
 /// The facts `record_converged` writes. Assembled from a verified [`manifest::Target`] on a
 /// full run, or from the previous record on an unchanged-publication run, so both paths write
 /// through this one function and a fast-path record can never drift from a full-path one.
@@ -855,6 +909,9 @@ fn record_converged(cfg: &ReceiverConfig, env: &dyn Env, facts: &ConvergedFacts,
             bytes.push(b'\n');
             atomicfile::write_atomic(&path, &bytes, 0o644)
         });
+    if written.is_ok() {
+        record_landed(cfg, &state);
+    }
     if let Err(error) = written {
         let removed = match fs::remove_file(&path) {
             Ok(()) => "the previous record was removed".to_string(),

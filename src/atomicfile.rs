@@ -79,6 +79,22 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> 
     result
 }
 
+/// Like [`write_atomic`], but leaves the file alone when it already holds exactly `bytes` with
+/// `mode`: nothing is written or renamed, so its inode and its times stay and nothing watching
+/// the path (a systemd `PathChanged=` unit, inotify) sees an event for an identical write.
+/// Returns whether the file was written.
+///
+/// For files that are an EVENT ("this changed"), as opposed to a record that is meant to move on
+/// every run (`converged-<plane>.json` carries a fresh `recordedAt` each time).
+pub fn write_atomic_if_changed(path: &Path, bytes: &[u8], mode: u32) -> Result<bool, String> {
+    let unchanged = fs::read(path).is_ok_and(|current| current == bytes)
+        && fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o7777 == mode);
+    if unchanged {
+        return Ok(false);
+    }
+    write_atomic(path, bytes, mode).map(|()| true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,6 +131,58 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_identical_write_leaves_the_file_untouched_and_a_different_one_replaces_it() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tmpdir("if-changed");
+        let path = dir.join("event.json");
+
+        assert_eq!(write_atomic_if_changed(&path, b"one\n", 0o644), Ok(true));
+        let first = fs::metadata(&path).expect("stat");
+        assert_eq!(first.permissions().mode() & 0o7777, 0o644);
+
+        // the same bytes, twice more: no write, so the inode and both times stay
+        for _ in 0..2 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert_eq!(write_atomic_if_changed(&path, b"one\n", 0o644), Ok(false));
+        }
+        let same = fs::metadata(&path).expect("stat");
+        assert_eq!(
+            (
+                same.ino(),
+                same.mtime(),
+                same.mtime_nsec(),
+                same.ctime(),
+                same.ctime_nsec()
+            ),
+            (
+                first.ino(),
+                first.mtime(),
+                first.mtime_nsec(),
+                first.ctime(),
+                first.ctime_nsec()
+            ),
+            "an identical write must not touch the file"
+        );
+
+        // other bytes: replaced by a rename (new inode), nothing else left in the directory
+        assert_eq!(write_atomic_if_changed(&path, b"two\n", 0o644), Ok(true));
+        assert_ne!(fs::metadata(&path).expect("stat").ino(), first.ino());
+        assert_eq!(fs::read(&path).expect("read"), b"two\n");
+        // the same bytes with another mode is a change too
+        assert_eq!(write_atomic_if_changed(&path, b"two\n", 0o600), Ok(true));
+        assert_eq!(
+            fs::metadata(&path).expect("stat").permissions().mode() & 0o7777,
+            0o600
+        );
+        let names: Vec<_> = fs::read_dir(&dir)
+            .expect("list")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("event.json")]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
