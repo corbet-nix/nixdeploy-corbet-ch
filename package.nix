@@ -23,9 +23,7 @@ stdenvNoCC.mkDerivation {
 
   src = fetchurl {
     url = "https://git.corbet.ch/corbet-infra/cdpl/releases/download/v${version}/nixdeploy-v${version}-${target}";
-    # FILL AFTER THE FIRST cdpl RELEASE with the command above. Until then this placeholder
-    # evaluates, and a build fails with a hash mismatch: nothing can run an unverified binary.
-    hash = lib.fakeHash;
+    hash = "sha256-gsNnQHLEihNs2XFg4Co9ddGtLW3YjPKLfYn/HKPp74k=";
   };
 
   dontUnpack = true;
