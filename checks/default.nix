@@ -14,7 +14,8 @@
 #                   were evaluated by nothing at all before this existed.
 #
 # Nothing here boots, activates or runs a generated script. The receiver binary's own
-# behaviour is tested where it lives -- `cargo test`, run by `package.nix`'s checkPhase -- and
+# behaviour is tested where it lives -- `cargo test` in the code repository corbet-infra/cdpl,
+# on every push there and before each release that package.nix fetches -- and
 # duplicating that here would only prove Nix can start a process.
 { pkgs, lib, nixpkgs, home-manager, system, nixdeployModule, backendAdapters }:
 

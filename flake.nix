@@ -20,7 +20,11 @@
   outputs = { self, nixpkgs, home-manager }:
     let
       lib = nixpkgs.lib;
-      supportedSystems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+      # aarch64-linux left with the in-repo build: the receiver is a released binary of corbet-infra/cdpl
+      # (package.nix), which ships x86_64 Linux only, and no aarch64 Linux machine runs a receiver. It
+      # returns here when that release carries an aarch64-linux binary. On aarch64-darwin the checks
+      # evaluate without the binary.
+      supportedSystems = [ "x86_64-linux" "aarch64-darwin" ];
       forAllSystems = lib.genAttrs supportedSystems;
       pkgsFor = system: import nixpkgs { inherit system; };
     in
@@ -93,50 +97,12 @@
         inherit (pkgs) lib;
       };
 
-      packages = forAllSystems (system:
+      # Only the systems the cdpl release ships a binary for (package.nix fetches it; nothing is compiled here).
+      packages = lib.genAttrs [ "x86_64-linux" ] (system:
         let pkgs = pkgsFor system; in
         rec {
           nixdeploy = pkgs.callPackage ./package.nix { };
           default = nixdeploy;
-        });
-
-      # The shell `nix develop` gives, spelled out. Without a `devShells.default` Nix falls back to
-      # the package's own build environment, and in that environment stdenv sets up for an `$out`
-      # that a shell never has.
-      #
-      # RUNPATH of everything linked here: a binary has to start without LD_LIBRARY_PATH (env -i, a
-      # child with a cleared environment), and it must not name a directory that does not exist.
-      #
-      #  - NIX_NO_SELF_RPATH: `nix develop` points `$out` at ./outputs/out, which is never built.
-      #    stdenv would still put `-rpath $out/lib` into NIX_LDFLAGS, so every binary linked here
-      #    carried that dead RUNPATH entry.
-      #  - The nix ld wrapper used to add a real rpath for every library a link uses. The link
-      #    driver on our workstations (wild-cc, or mold through COMPILER_PATH) does not pass
-      #    through that wrapper, but it does receive NIX_LDFLAGS. The hook therefore names the
-      #    directory of every library the linker can find (each -L store directory) and of the
-      #    compiler runtime (libgcc_s) itself, the same rule as ccid's check-shell. ELF only:
-      #    Darwin has no RUNPATH.
-      devShells = forAllSystems (system:
-        let pkgs = pkgsFor system; in {
-          default = pkgs.mkShell {
-            inputsFrom = [ self.packages.${system}.nixdeploy ];
-            NIX_NO_SELF_RPATH = true;
-            shellHook = lib.optionalString pkgs.stdenv.hostPlatform.isElf ''
-              _rpath_flags=""
-              for _flag in $NIX_LDFLAGS; do
-                case "$_flag" in
-                  -L${builtins.storeDir}/*)
-                    case " $_rpath_flags " in
-                      *" -rpath ''${_flag#-L} "*) ;;
-                      *) _rpath_flags="$_rpath_flags -rpath ''${_flag#-L}" ;;
-                    esac
-                    ;;
-                esac
-              done
-              export NIX_LDFLAGS="-rpath ${lib.getLib pkgs.stdenv.cc.cc}/lib$_rpath_flags $NIX_LDFLAGS"
-              unset _rpath_flags _flag
-            '';
-          };
         });
 
       checks = forAllSystems (system:

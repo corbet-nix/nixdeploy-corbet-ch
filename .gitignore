@@ -1,7 +1,5 @@
 result
 result-*
 
-# Cargo build artifacts. Cargo.lock is intentionally NOT ignored -- it's committed so
-# `nix build` (rustPlatform.buildRustPackage's cargoLock) works fully offline and
-# reproducibly.
+# Cargo build artifacts of older checkouts (the crate moved to corbet-infra/cdpl).
 /target

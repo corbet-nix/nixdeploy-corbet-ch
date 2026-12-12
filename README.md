@@ -321,10 +321,12 @@ under all four backends (the NixOS and Home Manager cases also use their real
 evaluators). The third exercises `lib/delta.nix` and `lib/manifest.nix` as pure
 values.
 
-The Rust test suite is run by Cargo. `package.nix` builds with
-`rustPlatform.buildRustPackage`, whose default `checkPhase` runs `cargo test`;
-this covers the unit tests in `src/` and the integration tests in `tests/it`
-(`outcome_test`, `pipeline_test`, `release_system_test`, `rings_test`). The
+The receiver and publisher binary is code of its own repository,
+[corbet-infra/cdpl](https://git.corbet.ch/corbet-infra/cdpl): its `cargo test`
+(the unit tests and the integration tests `outcome_test`, `pipeline_test`,
+`release_system_test`, `rings_test`) runs there, and `package.nix` here fetches
+its released static binary by version and checksum, compiling nothing. Comments
+in this repository that name `src/<file>.rs` point into that repository. This
 repository's CI selects Nix checks through `.ci/ccid.toml`.
 
 ## Documentation
