@@ -582,11 +582,13 @@ in
           nixdeploy.receiver.transition = {
             noReturnFrom = "switch";
             needs = "the new storage writer";
+            stateEpoch = 2;
+            migratesFrom = 1;
           };
         });
         t = (configJsonOf out).transition;
       in
-      t == { noReturnFrom = "switch"; needs = "the new storage writer"; }
+      t == { noReturnFrom = "switch"; needs = "the new storage writer"; stateEpoch = 2; migratesFrom = 1; }
       && !(nixosConfig ? transition)
     )
     "expected transition.noReturnFrom and needs in the rendered config, and nothing when it is unset")

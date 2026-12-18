@@ -270,6 +270,19 @@ in
     }))
     "expected a contract with its stateCommand to build cleanly")
 
+  (check "assertions/state-epoch-with-boot-counting-fails-the-build"
+    (buildFails (lib.recursiveUpdate validReceiver {
+      nixdeploy.receiver.transition = { noReturnFrom = "switch"; stateEpoch = 2; };
+      boot.loader.systemd-boot.bootCounting.enable = true;
+    }))
+    "expected a declared state epoch with boot counting enabled to fail the build")
+
+  (check "assertions/state-epoch-without-boot-counting-builds-fine"
+    (! buildFails (lib.recursiveUpdate validReceiver {
+      nixdeploy.receiver.transition = { noReturnFrom = "switch"; stateEpoch = 2; };
+    }))
+    "expected a declared state epoch without boot counting to build cleanly")
+
   # --- the module must load under all four backend values on its own, with the receiver and
   #     publisher both off -- merely stating a backend must never touch a primitive only one
   #     of the four targets actually have. Each of these composes ONLY nixdeployModule

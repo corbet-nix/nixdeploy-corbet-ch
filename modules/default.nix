@@ -359,9 +359,9 @@ let
   // optionalAttrs contractDeclared {
     contract = contractConfig;
   }
-  // optionalAttrs (cfg.receiver.transition.noReturnFrom != null) {
+  // optionalAttrs (cfg.receiver.transition.noReturnFrom != null || cfg.receiver.transition.stateEpoch != null) {
     transition = filterAttrs (_: v: v != null) {
-      inherit (cfg.receiver.transition) noReturnFrom needs;
+      inherit (cfg.receiver.transition) noReturnFrom needs stateEpoch migratesFrom;
     };
   }
   // optionalAttrs (cfg.receiver.holdWhile != null) {
@@ -1073,6 +1073,38 @@ in
           '';
         };
 
+        stateEpoch = mkOption {
+          type = types.nullOr types.ints.positive;
+          default = null;
+          example = 2;
+          description = ''
+            The version of the persistent state this closure reads and writes (a closure that
+            declares nothing is epoch 0). When the transition crosses its point of no return the
+            receiver raises a persistent FLOOR to this number, durably, before the switch can
+            write anything; from then on it refuses every closure with a lower epoch (a later
+            publication that names the old closure, a supersede, a completion) and does not call
+            an active one current. It is what keeps the old closure from running on the new
+            layout by any route the receiver controls.
+
+            The boot menu is not under the receiver's control: `switch-to-configuration`
+            installs the target's boot entry before it stops anything, so a switch that has begun
+            boots the target, but a menu choice or systemd-boot boot counting can still fall back
+            to an older entry. This module therefore refuses a host that declares an epoch while
+            `boot.loader.systemd-boot.bootCounting` is enabled, and remove the pre-change
+            generations from the boot menu once the transition has completed.
+          '';
+        };
+
+        migratesFrom = mkOption {
+          type = types.nullOr types.ints.positive;
+          default = null;
+          description = ''
+            The one declared way below the floor: this closure carries the procedure that reads
+            state of that epoch back (not merely the old software). The receiver admits it when
+            the floor equals this number and lowers the floor to this closure's own `stateEpoch`.
+          '';
+        };
+
         needs = mkOption {
           type = types.nullOr types.str;
           default = null;
@@ -1275,6 +1307,16 @@ in
       {
         assertion = !cfg.receiver.enable || contract.deferred == [ ] || contract.startCommand != null;
         message = "nixdeploy: receiver.contract.deferred names units but declares no startCommand to start them.";
+      }
+      {
+        assertion = !cfg.receiver.enable || cfg.receiver.transition.stateEpoch == null
+          || !(lib.attrByPath [ "boot" "loader" "systemd-boot" "bootCounting" "enable" ] false config);
+        message = ''
+          nixdeploy: receiver.transition.stateEpoch is declared while systemd-boot boot counting is
+          enabled: after a few failed boots the boot loader falls back to an OLDER generation, which
+          would run against state it cannot read. Turn boot.loader.systemd-boot.bootCounting off on
+          this host (or do not declare an epoch).
+        '';
       }
       {
         assertion = cfg.receiver.switchUnit.enable -> cfg.backend == "nixos";
