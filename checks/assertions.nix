@@ -255,6 +255,21 @@ in
     }))
     "expected switchUnit.enable on a non-nixos backend to fail the build")
 
+  (check "assertions/contract-units-need-a-state-command-off-nixos"
+    (buildFails (lib.recursiveUpdate validReceiver {
+      nixdeploy.receiver.contract.baseline = [ "sshd.service" ];
+    }))
+    "expected a contract that names units, with no adapter answering stateCommand, to fail the build")
+
+  (check "assertions/contract-with-its-state-command-builds-fine"
+    (! buildFails (lib.recursiveUpdate validReceiver {
+      nixdeploy.receiver.contract = {
+        baseline = [ "sshd.service" ];
+        stateCommand = "/nix/store/00000000000000000000000000000000-example/bin/state";
+      };
+    }))
+    "expected a contract with its stateCommand to build cleanly")
+
   # --- the module must load under all four backend values on its own, with the receiver and
   #     publisher both off -- merely stating a backend must never touch a primitive only one
   #     of the four targets actually have. Each of these composes ONLY nixdeployModule

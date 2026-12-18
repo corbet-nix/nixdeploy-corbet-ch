@@ -534,6 +534,43 @@ in
       && !(nixosConfig.activation ? pending))
     "expected a receiver without switchUnit.enable to render no switch unit and neither supervisor nor pending")
 
+  # The contract (receiver.contract): rendered as the shape src/contract.rs reads, only when
+  # something is declared; the NixOS adapter answers the three commands with systemd and lets a
+  # switch that selected the target but reported failed jobs (status 4) go on to the contract.
+  (check "emission/nixos/contract-renders-what-contract-rs-reads-and-enables-status-4"
+    (
+      let
+        out = evalWith "nixos" (lib.recursiveUpdate receiverFixture {
+          nixdeploy.receiver.contract = {
+            mounts = [ "/srv/pool" ];
+            services = { "db.service" = "active"; "old.service" = "inactive"; };
+            mustReturn = [ "writer.service" ];
+            baseline = [ "sshd.service" ];
+            readiness = [ "/nix/store/00000000000000000000000000000000-example/bin/ready" ];
+            deferred = [ "delivery-time.service" ];
+          };
+        });
+        c = (configJsonOf out).contract;
+      in
+      c.mounts == [ "/srv/pool" ]
+      && c.mustReturn == [ "writer.service" ]
+      && c.baseline == [ "sshd.service" ]
+      && c.deferred == [ "delivery-time.service" ]
+      && c.services == [
+        { unit = "db.service"; state = "active"; }
+        { unit = "old.service"; state = "inactive"; }
+      ]
+      && contains "systemctl show --property ActiveState --value" c.stateCommand
+      && contains "systemctl start" c.startCommand
+      && contains "list-units --failed" c.failedCommand
+      && (configJsonOf out).activation.selectedExitCodes == [ 4 ]
+    )
+    "expected the contract in the rendered config as src/contract.rs reads it, with the NixOS adapter's systemd commands and selectedExitCodes = [ 4 ]")
+
+  (check "emission/nixos/no-contract-renders-nothing-and-selects-no-exit-codes"
+    (!(nixosConfig ? contract) && !(nixosConfig.activation ? selectedExitCodes))
+    "expected a receiver that declares no contract to render neither the contract nor selectedExitCodes")
+
   # The negative that makes every positive above mean something: with the receiver off, the
   # module must add nothing at all to this machine -- no unit, no timer, no nix.conf setting.
   (check "emission/nixos/emits-nothing-when-the-receiver-is-disabled"

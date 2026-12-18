@@ -278,6 +278,14 @@ in
   # exactly the failure mode worth keeping loud.
   config = lib.mkIf (cfg.backend == "nixos") (lib.mkMerge [
     {
+      # The contract's three commands, answered by systemd on NixOS. Defaults only: a machine may
+      # replace any of them.
+      nixdeploy.receiver.contract = {
+        stateCommand = lib.mkDefault "${pkgs.systemd}/bin/systemctl show --property ActiveState --value";
+        startCommand = lib.mkDefault "${pkgs.systemd}/bin/systemctl start";
+        failedCommand = lib.mkDefault "${pkgs.systemd}/bin/systemctl list-units --failed --plain --no-legend --no-pager";
+      };
+
       nixdeploy.receiver.activation = {
         activate = "${activateScript}";
         currentPath = "${currentPathScript}";
@@ -294,6 +302,14 @@ in
           if cfg.receiver.switchUnit.enable
           then "${pkgs.systemd}/bin/systemctl start --wait ${cfg.receiver.switchUnit.name}.service"
           else null;
+        # A switch that selected the target but reported failed jobs (status 4) is judged by the
+        # target's contract when it declares one, not rolled back for whichever unit failed.
+        selectedExitCodes =
+          let c = cfg.receiver.contract; in
+          if c.mounts != [ ] || c.services != { } || c.mustReturn != [ ] || c.baseline != [ ]
+            || c.readiness != [ ] || c.deferred != [ ]
+          then [ 4 ]
+          else [ ];
         pending =
           if cfg.receiver.switchUnit.enable
           then "${pkgs.runtimeShell} -c 'test -e /run/nixos/start-list || test -e /run/nixos/restart-list || test -e /run/nixos/reload-list'"

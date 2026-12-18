@@ -120,6 +120,20 @@ let
         '';
       };
 
+      selectedExitCodes = mkOption {
+        type = types.listOf types.int;
+        default = [ ];
+        example = [ 4 ];
+        description = ''
+          Exit codes of `activate` that mean "the target is selected, some jobs failed" (on NixOS:
+          4 from `switch-to-configuration`). When the target declares a contract
+          (`nixdeploy.receiver.contract`), such an exit does not end the run as a failed
+          activation: the machine is judged by the contract, which names what must be true,
+          instead of being rolled back because of whichever unit happened to be among the failed
+          jobs. A target without a contract is judged as before whatever this lists.
+        '';
+      };
+
       pending = mkOption {
         type = types.nullOr types.str;
         default = null;
@@ -287,6 +301,18 @@ let
   # than written as `null`, so a receiver with one sink configured says only that.
   # `checks/emission.nix` proves both directions: a receiver with neither configured renders
   # neither key, and one with either configured renders it verbatim.
+  contract = cfg.receiver.contract;
+  contractDeclared =
+    contract.mounts != [ ] || contract.services != { } || contract.mustReturn != [ ]
+    || contract.baseline != [ ] || contract.readiness != [ ] || contract.deferred != [ ];
+  contractConfig = {
+    inherit (contract) mounts mustReturn baseline readiness deferred;
+    services = lib.mapAttrsToList (unit: state: { inherit unit state; }) contract.services;
+  }
+  // filterAttrs (_: v: v != null) {
+    inherit (contract) stateCommand startCommand failedCommand;
+  };
+
   receiverConfig = {
     manifest = {
       inherit (cfg.receiver.manifest) publicKey;
@@ -318,12 +344,18 @@ let
     }
     // optionalAttrs (cfg.receiver.activation.pending != null) {
       inherit (cfg.receiver.activation) pending;
+    }
+    // optionalAttrs (cfg.receiver.activation.selectedExitCodes != [ ]) {
+      inherit (cfg.receiver.activation) selectedExitCodes;
     };
     holdUnits = cfg.receiver.holdUnits;
     holdOnStop = cfg.receiver.holdOnStop;
     healthGate = cfg.receiver.healthGate;
     retryFailedActivation = cfg.receiver.retryFailedActivation;
     nixBinary = cfg.receiver.nixBinary;
+  }
+  // optionalAttrs contractDeclared {
+    contract = contractConfig;
   }
   // optionalAttrs (cfg.receiver.holdWhile != null) {
     inherit (cfg.receiver) holdWhile;
@@ -1012,6 +1044,96 @@ in
         '';
       };
 
+      contract = {
+        mounts = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          example = [ "/srv/pool" ];
+          description = ''
+            Mount points that must be mounted once an activation of this closure is over.
+          '';
+        };
+
+        services = mkOption {
+          type = types.attrsOf (types.enum [ "active" "inactive" ]);
+          default = { };
+          example = { "db.service" = "active"; "old-writer.service" = "inactive"; };
+          description = ''
+            Services in the state this closure declares for them: `active`, or `inactive` for one
+            the closure deliberately stops.
+          '';
+        };
+
+        mustReturn = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = ''
+            Services the switch stops on the way (a storage writer, for one) that must be running
+            again when it is over. The receiver records them in its transition journal and fails
+            the gate while any is not active.
+          '';
+        };
+
+        baseline = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = ''
+            A small permanent baseline of indispensable units that must be active whether or not
+            the change touched them.
+          '';
+        };
+
+        readiness = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = ''
+            Commands (an absolute path and fixed arguments, no shell) that must exit zero: the
+            readiness of what the activation changed.
+          '';
+        };
+
+        deferred = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          example = [ "delivery-time.service" ];
+          description = ''
+            Units that depend on something the activation restarts (a reporting or accounting
+            unit that needs the cluster the switch is restarting). They are not judged: once the
+            rest of the contract holds the receiver starts them with `startCommand`, and each
+            reports its own result without ever failing the gate.
+          '';
+        };
+
+        stateCommand = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = ''
+            Prints the state of the unit given as its last argument (`active`, `inactive`, ...);
+            its exit status is not judged. Required with `services`, `mustReturn` or `baseline`;
+            the NixOS adapter defaults it to `systemctl show --property ActiveState --value`.
+          '';
+        };
+
+        startCommand = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = ''
+            Starts the unit given as its last argument. Required with `deferred`; the NixOS
+            adapter defaults it to `systemctl start`.
+          '';
+        };
+
+        failedCommand = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = ''
+            Prints the machine's failed units, one per line, unit name first. When set, the
+            failed units outside the contract are reported in `contract-<plane>.json` (and
+            never judged); the NixOS adapter defaults it to `systemctl list-units --failed`.
+          '';
+        };
+      };
+
       switchUnit = {
         enable = mkOption {
           type = types.bool;
@@ -1091,6 +1213,16 @@ in
         assertion = cfg.receiver.enable -> cfg.receiver.buildLocality == "local"
           || cfg.receiver.manifest.url != "" || cfg.receiver.manifest.sources != [ ];
         message = "nixdeploy: a receiver that does not build locally must be told where its manifest is (manifest.url or manifest.sources).";
+      }
+      {
+        assertion = !cfg.receiver.enable
+          || (contract.services == { } && contract.mustReturn == [ ] && contract.baseline == [ ])
+          || contract.stateCommand != null;
+        message = "nixdeploy: receiver.contract names units but declares no stateCommand to ask their state.";
+      }
+      {
+        assertion = !cfg.receiver.enable || contract.deferred == [ ] || contract.startCommand != null;
+        message = "nixdeploy: receiver.contract.deferred names units but declares no startCommand to start them.";
       }
       {
         assertion = cfg.receiver.switchUnit.enable -> cfg.backend == "nixos";

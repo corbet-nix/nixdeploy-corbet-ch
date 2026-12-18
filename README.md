@@ -144,6 +144,13 @@ A standalone Home Manager configuration composes
 | `nixdeploy.receiver.job` | `attrs`, read-only | derived | The scheduled job: `name`, `description`, `argv`, `intervalSeconds`, `notify`. |
 | `nixdeploy.receiver.interval` | `ints.positive` | `3600` | Seconds between checks when no event channel is configured. |
 | `nixdeploy.receiver.healthGate` | `listOf str` | `[ ]` | Commands that must exit zero after activation; the list is read from the target closure's own shipped config. |
+| `nixdeploy.receiver.contract.mounts` | `listOf str` | `[ ]` | Mount points that must be mounted once the activation is over. |
+| `nixdeploy.receiver.contract.services` | `attrsOf (enum [ "active" "inactive" ])` | `{ }` | Services in the state the closure declares (`inactive` = deliberately stopped). |
+| `nixdeploy.receiver.contract.mustReturn` | `listOf str` | `[ ]` | Services the switch stops on the way that must be running again at the end. |
+| `nixdeploy.receiver.contract.baseline` | `listOf str` | `[ ]` | Indispensable units that must be active whatever the change touched. |
+| `nixdeploy.receiver.contract.readiness` | `listOf str` | `[ ]` | Commands that must exit zero: readiness of what changed. |
+| `nixdeploy.receiver.contract.deferred` | `listOf str` | `[ ]` | Units that depend on something the activation restarts: started once the rest holds, each reporting its own result, never judged. |
+| `nixdeploy.receiver.contract.stateCommand` / `startCommand` / `failedCommand` | `nullOr str` | `null` (systemd on NixOS) | Print a unit's state / start a unit / list failed units. |
 | `nixdeploy.receiver.switchUnit.enable` | `bool` | `false` | Run every state-changing switch under its own on-demand unit (`nixdeploy-receiver-switch`) instead of as a child of the receiver, journaling the transition first. Stopping the receiver then never kills a half-done switch, and an unfinished transition (or a `/run/nixos/*-list` a cut-short switch left behind) is completed by the next run before any other target. `nixos` backend only. |
 | `nixdeploy.receiver.switchUnit.name` | `str`, read-only | `"nixdeploy-receiver-switch"` | Name of that unit. |
 | `nixdeploy.receiver.retryFailedActivation` | `bool` | `true` | Retry one failed activation before keeping the target pinned. |
@@ -192,6 +199,7 @@ the defaults; the adapter applies the effective values.
 | `...activation.activate` | `str` | required | Command that makes the machine become the given closure. |
 | `...activation.currentPath` | `str` | required | Command printing the store path the machine is running now. |
 | `...activation.rollback` | `nullOr str` | `null` | Command returning the machine to the exact previous closure; `null` means rollback is unavailable. |
+| `...activation.selectedExitCodes` | `listOf int` | `[ ]` | Exit codes of `activate` that mean "target selected, some jobs failed"; with a contract the machine is then judged by it instead of rolled back. The `nixos` adapter sets `[ 4 ]` when a contract is declared. |
 | `...activation.supervisor` | `nullOr str` | `null` | Command that runs the switch under a unit of its own and returns when it ended; set by the `nixos` adapter when `switchUnit.enable`. |
 | `...activation.pending` | `nullOr str` | `null` | Probe (exit 0 = an interrupted switch left work behind); set by the `nixos` adapter when `switchUnit.enable`. |
 | `...activation.preflight` | `nullOr str` | `null` | Side-effect-free dry-activation command; `null` means the backend cannot predict unit changes. |
