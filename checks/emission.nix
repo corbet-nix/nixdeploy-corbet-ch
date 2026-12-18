@@ -701,6 +701,23 @@ in
     )
     "expected `report` to be rendered only when a URL is configured, without a null tokenFile")
 
+  # Manifest sources (receiver.manifest.sources): the list reaches the file whole and in order,
+  # `url` carries its first element for a receiver binary that knows no list, and with no list
+  # the manifest block is exactly what it was.
+  (check "emission/config-file/renders-the-manifest-sources-in-order"
+    (
+      let
+        sources = [ "https://origin.example.org/stable.json" "file:///var/lib/origin/stable.json" ];
+        json = configJsonOf (evalWith "nixos" (lib.recursiveUpdate receiverFixture {
+          nixdeploy.receiver.manifest = { url = ""; inherit sources; };
+        }));
+      in
+      json.manifest.sources == sources
+      && json.manifest.url == builtins.head sources
+      && !(nixosConfig.manifest ? sources)
+    )
+    "expected manifest.sources to be rendered verbatim and in order, with url naming the first, and omitted when empty")
+
   (check "emission/config-file/renders-the-host-key-only-when-declared"
     (
       let

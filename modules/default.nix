@@ -263,7 +263,15 @@ let
   # neither key, and one with either configured renders it verbatim.
   receiverConfig = {
     manifest = {
-      inherit (cfg.receiver.manifest) url publicKey;
+      inherit (cfg.receiver.manifest) publicKey;
+      # The first source, so a receiver binary that knows no `sources` list still reads the
+      # preferred one; the full list only when one is declared.
+      url = if cfg.receiver.manifest.sources != [ ]
+        then builtins.head cfg.receiver.manifest.sources
+        else cfg.receiver.manifest.url;
+    }
+    // optionalAttrs (cfg.receiver.manifest.sources != [ ]) {
+      inherit (cfg.receiver.manifest) sources;
     };
     plane = {
       inherit (cfg.receiver.plane) name;
@@ -880,8 +888,10 @@ in
       manifest = {
         url = mkOption {
           type = types.str;
+          default = "";
           description = ''
-            Where to fetch the manifest naming this machine's target closure.
+            Where to fetch the manifest naming this machine's target closure. The single-source
+            spelling: `sources` below is the list form and wins when it is non-empty.
 
             This should be reachable WITHOUT any overlay, VPN or mesh this deployment also
             deploys. Delivery that depends on the network it delivers cannot deliver the
@@ -892,6 +902,22 @@ in
             local URL and add the origin service to the receiver unit's host-specific
             ordering. Routing its first boot fetch out through a tunnel hosted by the same
             machine creates a dependency this generic adapter cannot infer or satisfy.
+          '';
+        };
+
+        sources = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          example = [ "https://origin.example.org/stable.json" "file:///var/lib/origin/stable.json" ];
+          description = ''
+            Where the signed publication can be read, in order of preference: an http(s) URL, a
+            `file://` URL or an absolute path. The receiver tries them in order; the first source
+            whose bytes fetch AND verify decides, and a source that is reachable but serves bytes
+            that do not verify is skipped like an unreachable one. A machine that must be able to
+            receive its own repair lists a local file here beside the network source, so the repair
+            does not depend on a service that the repaired change may have taken down. Every source
+            is verified against `publicKey` exactly alike; a file source has no more authority than
+            a URL. A schema-v3 manifest reads its detached signature from `<source>.sig`.
           '';
         };
 
@@ -1004,8 +1030,8 @@ in
       }
       {
         assertion = cfg.receiver.enable -> cfg.receiver.buildLocality == "local"
-          || cfg.receiver.manifest.url != "";
-        message = "nixdeploy: a receiver that does not build locally must be told where its manifest is.";
+          || cfg.receiver.manifest.url != "" || cfg.receiver.manifest.sources != [ ];
+        message = "nixdeploy: a receiver that does not build locally must be told where its manifest is (manifest.url or manifest.sources).";
       }
       {
         assertion = cfg.backend == "nix-darwin" -> cfg.receiver.buildLocality == "local";

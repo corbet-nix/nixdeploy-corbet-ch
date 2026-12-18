@@ -239,6 +239,15 @@ in
     }))
     "expected buildLocality = \"remote\" with an empty manifest.url to fail the build, but it succeeded")
 
+  (check "assertions/remote-locality-with-only-manifest-sources-builds-fine"
+    (! buildFails (lib.recursiveUpdate validReceiver {
+      nixdeploy.receiver.manifest = {
+        url = "";
+        sources = [ "file:///var/lib/origin/stable.json" ];
+      };
+    }))
+    "a receiver told where its manifest is by `sources` alone should build, but it did not")
+
   # --- the module must load under all four backend values on its own, with the receiver and
   #     publisher both off -- merely stating a backend must never touch a primitive only one
   #     of the four targets actually have. Each of these composes ONLY nixdeployModule
