@@ -573,6 +573,24 @@ in
     )
     "expected the contract in the rendered config as src/contract.rs reads it, with the NixOS adapter's systemd commands and selectedExitCodes = [ 4 ]")
 
+  # The transition declaration travels IN THE CLOSURE: it is rendered into the config the closure
+  # ships, so a later publication that names the closure carries it without any flag.
+  (check "emission/nixos/transition-is-rendered-into-the-closures-own-config"
+    (
+      let
+        out = evalWith "nixos" (lib.recursiveUpdate receiverFixture {
+          nixdeploy.receiver.transition = {
+            noReturnFrom = "switch";
+            needs = "the new storage writer";
+          };
+        });
+        t = (configJsonOf out).transition;
+      in
+      t == { noReturnFrom = "switch"; needs = "the new storage writer"; }
+      && !(nixosConfig ? transition)
+    )
+    "expected transition.noReturnFrom and needs in the rendered config, and nothing when it is unset")
+
   (check "emission/nixos/no-contract-renders-nothing-and-selects-no-exit-codes"
     (!(nixosConfig ? contract) && !(nixosConfig.activation ? selectedExitCodes))
     "expected a receiver that declares no contract to render neither the contract nor selectedExitCodes")

@@ -359,6 +359,11 @@ let
   // optionalAttrs contractDeclared {
     contract = contractConfig;
   }
+  // optionalAttrs (cfg.receiver.transition.noReturnFrom != null) {
+    transition = filterAttrs (_: v: v != null) {
+      inherit (cfg.receiver.transition) noReturnFrom needs;
+    };
+  }
   // optionalAttrs (cfg.receiver.holdWhile != null) {
     inherit (cfg.receiver) holdWhile;
   }
@@ -1048,6 +1053,34 @@ in
           forever. The receiver classifies these separately; adapters and gate commands
           must not swallow the distinction by exiting zero on their own errors.
         '';
+      };
+
+      transition = {
+        noReturnFrom = mkOption {
+          type = types.nullOr (types.enum [ "switch" "gate" ]);
+          default = null;
+          description = ''
+            Where this closure may no longer be undone: from `switch` (the moment its switch
+            starts: the new writers may run before the switch has ended, the right point for a
+            change in how persistent data is read) or from `gate` (once it is active and being
+            judged). Past that point a failed switch or gate does NOT activate the predecessor and
+            pins nothing: the receiver reports `blocked` and every run continues forward.
+
+            Declared HERE, in the closure, because the closure is what the release signs and what
+            every later publication names: a flag on one promotion is gone from the next, and the
+            next unrelated promotion would then roll this closure back. When a release declares
+            the same, the earlier point wins. `null`: today's behaviour, a failure is rolled back.
+          '';
+        };
+
+        needs = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = ''
+            What an operator must do or wait for when the transition cannot complete, in words;
+            shown in the `blocked` report.
+          '';
+        };
       };
 
       contract = {

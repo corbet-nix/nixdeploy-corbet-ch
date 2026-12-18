@@ -152,6 +152,8 @@ A standalone Home Manager configuration composes
 | `nixdeploy.receiver.contract.informational` | `listOf str` | `[ ]` | Units whose failure during a switch is expected and only reported. Any OTHER unit the switch itself fails (failed after, not before) fails the gate. |
 | `nixdeploy.receiver.contract.deferred` | `listOf str` | `[ ]` | Units that depend on something the activation restarts: started once the rest holds, each reporting its own result, never judged. |
 | `nixdeploy.receiver.contract.stateCommand` / `startCommand` / `failedCommand` | `nullOr str` | `null` (systemd on NixOS) | Print a unit's state / start a unit / list failed units. |
+| `nixdeploy.receiver.transition.noReturnFrom` | `nullOr (enum [ "switch" "gate" ])` | `null` | Where THIS closure may no longer be undone. Declared in the closure (not on a promotion) so every later publication that names it carries it; past it a failure is `blocked`, never rolled back. |
+| `nixdeploy.receiver.transition.needs` | `nullOr str` | `null` | What an operator must do or wait for when it cannot complete. |
 | `nixdeploy.receiver.switchUnit.enable` | `bool` | `false` | Run every state-changing switch under its own on-demand unit (`nixdeploy-receiver-switch`) instead of as a child of the receiver, journaling the transition first. Stopping the receiver then never kills a half-done switch, and an unfinished transition (or a `/run/nixos/*-list` a cut-short switch left behind) is completed by the next run before any other target. `nixos` backend only. |
 | `nixdeploy.receiver.switchUnit.name` | `str`, read-only | `"nixdeploy-receiver-switch"` | Name of that unit. |
 | `nixdeploy.receiver.retryFailedActivation` | `bool` | `true` | Retry one failed activation before keeping the target pinned. |
