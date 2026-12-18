@@ -270,6 +270,26 @@ in
     }))
     "expected a contract with its stateCommand to build cleanly")
 
+  # An epoch without a point of no return protects nothing (the floor is raised at the crossing),
+  # and a point without an epoch cannot tell which switch crosses it.
+  (check "assertions/state-epoch-without-no-return-fails-the-build"
+    (buildFails (lib.recursiveUpdate validReceiver {
+      nixdeploy.receiver.transition.stateEpoch = 2;
+    }))
+    "expected stateEpoch without noReturnFrom to fail the build")
+
+  (check "assertions/no-return-without-state-epoch-fails-the-build"
+    (buildFails (lib.recursiveUpdate validReceiver {
+      nixdeploy.receiver.transition.noReturnFrom = "switch";
+    }))
+    "expected noReturnFrom without stateEpoch to fail the build")
+
+  (check "assertions/migrates-from-without-state-epoch-fails-the-build"
+    (buildFails (lib.recursiveUpdate validReceiver {
+      nixdeploy.receiver.transition.migratesFrom = 2;
+    }))
+    "expected migratesFrom without stateEpoch to fail the build")
+
   (check "assertions/state-epoch-with-boot-counting-fails-the-build"
     (buildFails (lib.recursiveUpdate validReceiver {
       nixdeploy.receiver.transition = { noReturnFrom = "switch"; stateEpoch = 2; };

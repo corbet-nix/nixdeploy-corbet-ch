@@ -1064,7 +1064,10 @@ in
             starts: the new writers may run before the switch has ended, the right point for a
             change in how persistent data is read) or from `gate` (once it is active and being
             judged). Past that point a failed switch or gate does NOT activate the predecessor and
-            pins nothing: the receiver reports `blocked` and every run continues forward.
+            pins nothing: the receiver reports `blocked` and every run continues forward. Requires
+            `stateEpoch`, and applies only to a switch that CHANGES the epoch: this is host
+            configuration, so every later closure of the host carries it, and a switch to a closure of
+            the same epoch keeps the ordinary rollback.
 
             Declared HERE, in the closure, because the closure is what the release signs and what
             every later publication names: a flag on one promotion is gone from the next, and the
@@ -1318,6 +1321,22 @@ in
       {
         assertion = !cfg.receiver.enable || contract.deferred == [ ] || contract.startCommand != null;
         message = "nixdeploy: receiver.contract.deferred names units but declares no startCommand to start them.";
+      }
+      {
+        assertion = !cfg.receiver.enable
+          || (cfg.receiver.transition.noReturnFrom == null) == (cfg.receiver.transition.stateEpoch == null);
+        message = ''
+          nixdeploy: receiver.transition.noReturnFrom and receiver.transition.stateEpoch go together.
+          The epoch is what the receiver's floor is raised to when the point of no return is crossed
+          (an epoch without a point protects nothing), and the point only applies to a switch that
+          changes the epoch (a point without an epoch cannot tell which switch crosses it).
+        '';
+      }
+      {
+        assertion = !cfg.receiver.enable
+          || cfg.receiver.transition.migratesFrom == null
+          || cfg.receiver.transition.stateEpoch != null;
+        message = "nixdeploy: receiver.transition.migratesFrom needs receiver.transition.stateEpoch (the epoch it lowers the floor to).";
       }
       {
         assertion = !cfg.receiver.enable || cfg.receiver.transition.stateEpoch == null
