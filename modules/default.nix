@@ -308,7 +308,7 @@ let
     || contract.baseline != [ ] || contract.readiness != [ ] || contract.deferred != [ ]
     || contract.informational != [ ];
   contractConfig = {
-    inherit (contract) mounts mustReturn baseline readiness deferred informational settleSeconds;
+    inherit (contract) mounts mustReturn baseline readiness deferred informational settleSeconds stableSeconds;
     services = lib.mapAttrsToList (unit: state: { inherit unit state; }) contract.services;
   }
   // filterAttrs (_: v: v != null) {
@@ -1177,6 +1177,19 @@ in
           '';
         };
 
+        stableSeconds = mkOption {
+          type = types.ints.unsigned;
+          default = 5;
+          description = ''
+            After a unit that must run is active, how long it must STAY active, without
+            restarting, before the contract passes it. A crash-looping service is `active` for a
+            moment between its restarts, so a single glance (or the first `active` of the settle
+            wait) would pass it; a unit in `auto-restart`, or whose restart counter rises during
+            this period, fails the gate. Needs the state command to print `systemctl show` form
+            (the NixOS default does). 0 judges at the first sample.
+          '';
+        };
+
         informational = mkOption {
           type = types.listOf types.str;
           default = [ ];
@@ -1206,9 +1219,10 @@ in
           type = types.nullOr types.str;
           default = null;
           description = ''
-            Prints the state of the unit given as its last argument (`active`, `inactive`, ...);
-            its exit status is not judged. Required with `services`, `mustReturn` or `baseline`;
-            the NixOS adapter defaults it to `systemctl show --property ActiveState --value`.
+            Prints the state of the unit given as its last argument (a bare word such as `active`, or
+            `systemctl show` form `ActiveState=`, `SubState=`, `NRestarts=`, which also lets the
+            receiver see crash loops); its exit status is not judged. Required with `services`, `mustReturn` or `baseline`;
+            the NixOS adapter defaults it to `systemctl show --property ActiveState,SubState,NRestarts`.
           '';
         };
 

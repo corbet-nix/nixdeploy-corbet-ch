@@ -149,6 +149,7 @@ A standalone Home Manager configuration composes
 | `nixdeploy.receiver.contract.mustReturn` | `listOf str` | `[ ]` | Services the switch stops on the way that must be running again at the end. |
 | `nixdeploy.receiver.contract.baseline` | `listOf str` | `[ ]` | Indispensable units that must be active whatever the change touched. |
 | `nixdeploy.receiver.contract.readiness` | `listOf str` | `[ ]` | Commands that must exit zero: readiness of what changed. |
+| `nixdeploy.receiver.contract.stableSeconds` | `ints.unsigned` | `5` | After a must-run unit is active it must stay active, without restarting, this long; `auto-restart` or a rising `NRestarts` fails the gate (crash loops flicker `active`). |
 | `nixdeploy.receiver.contract.settleSeconds` | `ints.unsigned` | `60` | Bounded wait for units still `activating` when the switch returns, before they are judged. |
 | `nixdeploy.receiver.contract.informational` | `listOf str` | `[ ]` | Units whose failure during a switch is expected and only reported. Any OTHER unit the switch itself fails (failed after, not before) fails the gate. |
 | `nixdeploy.receiver.contract.deferred` | `listOf str` | `[ ]` | Units that depend on something the activation restarts: started once the rest holds, each reporting its own result, never judged. |

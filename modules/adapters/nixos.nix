@@ -286,7 +286,7 @@ in
       # The contract's three commands, answered by systemd on NixOS. Defaults only: a machine may
       # replace any of them.
       nixdeploy.receiver.contract = {
-        stateCommand = lib.mkDefault "${pkgs.systemd}/bin/systemctl show --property ActiveState --value";
+        stateCommand = lib.mkDefault "${pkgs.systemd}/bin/systemctl show --property ActiveState,SubState,NRestarts";
         startCommand = lib.mkDefault "${pkgs.systemd}/bin/systemctl start";
         failedCommand = lib.mkDefault "${pkgs.systemd}/bin/systemctl list-units --state=failed,auto-restart --plain --no-legend --no-pager";
       };

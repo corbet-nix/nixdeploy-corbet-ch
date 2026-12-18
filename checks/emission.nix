@@ -554,6 +554,7 @@ in
             deferred = [ "delivery-time.service" ];
             informational = [ "noisy.service" ];
             settleSeconds = 90;
+            stableSeconds = 7;
           };
         });
         c = (configJsonOf out).contract;
@@ -564,11 +565,12 @@ in
       && c.deferred == [ "delivery-time.service" ]
       && c.informational == [ "noisy.service" ]
       && c.settleSeconds == 90
+      && c.stableSeconds == 7
       && c.services == [
         { unit = "db.service"; state = "active"; }
         { unit = "old.service"; state = "inactive"; }
       ]
-      && contains "systemctl show --property ActiveState --value" c.stateCommand
+      && contains "systemctl show --property ActiveState,SubState,NRestarts" c.stateCommand
       && contains "systemctl start" c.startCommand
       && contains "list-units --state=failed,auto-restart" c.failedCommand
       && (configJsonOf out).activation.selectedExitCodes == [ 4 ]
