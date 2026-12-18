@@ -14,11 +14,15 @@
 # `$closure/bin/switch-to-configuration switch` (the wrapped `switch-to-configuration-ng`
 # every NixOS closure ships at that path -- see
 # `nixos/modules/system/activation/switchable-system.nix` in Nixpkgs) updates
-# `/run/current-system` to the new closure BEFORE it starts stopping, reloading or
-# restarting a single systemd unit -- confirmed directly in its own source, a comment on
-# the per-user activation path in `switch-to-configuration-ng`'s `main.rs`: "By the time
+# `/run/current-system` to the new closure only LATER in its run: a NixOS VM test with real
+# systemd and real switch-to-configuration (nixpkgs a32edd76) showed it still names the
+# PREDECESSOR while the changed units are stopped and the activation script runs, and a switch
+# killed at that point leaves `/run/current-system` on the predecessor (the work lists in
+# `/run/nixos` are what such a switch leaves behind, see pending-switch.nix). By the time the
+# per-user activation child runs, /etc and /run/current-system have already moved ("By the time
 # this child runs, /etc (and /run/current-system) have already been switched to the new
-# configuration." Unit stop/reload/restart/start failures that happen AFTER that point
+# configuration", a comment in `switch-to-configuration-ng`'s `main.rs`). Unit stop/reload/
+# restart/start failures that happen AFTER that move
 # each set the process's own exit code to a non-zero "jobs failed" value (4, in the
 # current implementation). `/run/current-system` then names the requested closure even
 # though its unit transition did not complete. That is a PARTIAL switch, not convergence.
