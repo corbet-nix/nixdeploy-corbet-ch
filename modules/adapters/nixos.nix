@@ -286,6 +286,18 @@ in
 
         schedule = scheduling.mkSchedule;
         nixSettings = nixConf.mkNixSettings;
+
+        # The switch under its own unit (receiver.switchUnit): the receiver starts the unit and
+        # waits; the unit runs `nixdeploy switch` against the transition journal. `pending` is
+        # how a cut-short `switch-to-configuration` is noticed: it leaves its work lists behind.
+        supervisor =
+          if cfg.receiver.switchUnit.enable
+          then "${pkgs.systemd}/bin/systemctl start --wait ${cfg.receiver.switchUnit.name}.service"
+          else null;
+        pending =
+          if cfg.receiver.switchUnit.enable
+          then "${pkgs.runtimeShell} -c 'test -e /run/nixos/start-list || test -e /run/nixos/restart-list || test -e /run/nixos/reload-list'"
+          else null;
       };
 
       nixdeploy.publisher.schedule = publisherSchedule;
@@ -310,6 +322,45 @@ in
         '';
       }
     ]))
+
+    (lib.mkIf (cfg.receiver.enable && cfg.receiver.switchUnit.enable)
+      (forward "switchUnit" {
+        systemd.services.${cfg.receiver.switchUnit.name} = {
+          description = "nixdeploy switch: runs the activation recorded in the transition journal";
+
+          # On demand only: the receiver starts it when it has recorded a transition. Never at
+          # boot (an unfinished transition is resumed by the receiver, which records first).
+          #
+          # The switch this unit performs may change this very unit. Restarting or stopping it
+          # while it runs would kill the activation it exists to protect, so it is left alone:
+          # the new definition is used the next time it is started.
+          restartIfChanged = false;
+          stopIfChanged = false;
+
+          serviceConfig = {
+            Type = "oneshot";
+            StateDirectory = "nixdeploy";
+            CacheDirectory = "nixdeploy";
+            Environment = [
+              "HOME=/var/lib/nixdeploy"
+              "XDG_CACHE_HOME=/var/cache/nixdeploy"
+            ];
+            ExecStart = lib.escapeShellArgs [
+              "${cfg.receiver.package}/bin/nixdeploy"
+              "switch"
+              "-config"
+              cfg.receiver.configPath
+            ];
+            # It exits non-zero only when it could not do or record its job; a failed
+            # activation is recorded in the journal, not turned into a failed unit.
+            Restart = "no";
+            # Same reasoning as the receiver: a timeout that kills a switch half way is worse
+            # than a slow switch.
+            TimeoutStartSec = "infinity";
+            SyslogIdentifier = cfg.receiver.switchUnit.name;
+          };
+        };
+      }))
 
     (lib.mkIf cfg.publisher.enable
       (forward "publisherSchedule" (cfg.publisher.schedule cfg.publisher.job)))

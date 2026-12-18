@@ -106,6 +106,32 @@ let
         '';
       };
 
+      supervisor = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          Command that runs the switch under a unit of its own and returns when it ended, for
+          example `systemctl start --wait <switch unit>`. When set, the receiver records its
+          intent in the transition journal, runs this command INSTEAD of spawning `activate` as
+          its own child, and reads the result from the journal; the unit runs `nixdeploy switch`,
+          which performs `activate` and records what happened. Stopping the receiver unit then
+          stops only the waiting, never a switch that is half way: a child of the receiver would
+          die with it. `null` keeps today's behaviour (the receiver runs `activate` itself).
+        '';
+      };
+
+      pending = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          Command that exits zero when an interrupted switch has left work behind (on NixOS: the
+          start, restart or reload list a `switch-to-configuration` that did not finish leaves
+          in `/run/nixos`). The receiver then completes that switch -- the active closure is
+          activated again and judged by its own gate -- before it accepts any target. `null`
+          means this backend cannot tell.
+        '';
+      };
+
       # ---------------------------------------------------------------------------------
       # The two verbs below are EVAL-TIME FUNCTIONS returning configuration fragments, not
       # command lines the receiver ever runs. They are deliberately never written into the
@@ -284,6 +310,14 @@ let
     maxInplaceDeltaBytes = cfg.receiver.maxInplaceDeltaBytes;
     activation = {
       inherit (cfg.receiver.activation) activate currentPath rollback preflight;
+    }
+    # Omitted when unset, like the other optional keys: a receiver that does not use them
+    # renders the config it always rendered.
+    // optionalAttrs (cfg.receiver.activation.supervisor != null) {
+      inherit (cfg.receiver.activation) supervisor;
+    }
+    // optionalAttrs (cfg.receiver.activation.pending != null) {
+      inherit (cfg.receiver.activation) pending;
     };
     holdUnits = cfg.receiver.holdUnits;
     holdOnStop = cfg.receiver.holdOnStop;
@@ -978,6 +1012,31 @@ in
         '';
       };
 
+      switchUnit = {
+        enable = mkOption {
+          type = types.bool;
+          default = false;
+          description = ''
+            Run every state-changing switch under a unit of its own, `${receiverName}-switch`,
+            instead of as a child of the receiver. The receiver journals its intent
+            (`transition-<plane>.json` in `stateDirectory`), starts the unit and waits; the unit
+            runs `nixdeploy switch -config <configPath>`, which performs the activation and
+            records the result. Stopping the receiver unit (or the watcher) no longer kills a
+            switch between stopping and starting services, and an unfinished transition (or a
+            `/run/nixos/*-list` a cut-short switch left behind) is completed by the next run
+            before any other target is accepted. Declared on demand: the unit is never started
+            at boot, and is neither restarted nor stopped when a switch changes it. NixOS only.
+          '';
+        };
+
+        name = mkOption {
+          type = types.str;
+          readOnly = true;
+          default = "${receiverName}-switch";
+          description = "Name of the switch unit (without `.service`).";
+        };
+      };
+
       retryFailedActivation = mkOption {
         type = types.bool;
         default = true;
@@ -1032,6 +1091,10 @@ in
         assertion = cfg.receiver.enable -> cfg.receiver.buildLocality == "local"
           || cfg.receiver.manifest.url != "" || cfg.receiver.manifest.sources != [ ];
         message = "nixdeploy: a receiver that does not build locally must be told where its manifest is (manifest.url or manifest.sources).";
+      }
+      {
+        assertion = cfg.receiver.switchUnit.enable -> cfg.backend == "nixos";
+        message = "nixdeploy: receiver.switchUnit.enable is available on the nixos backend only.";
       }
       {
         assertion = cfg.backend == "nix-darwin" -> cfg.receiver.buildLocality == "local";

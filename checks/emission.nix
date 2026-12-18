@@ -506,6 +506,34 @@ in
       && (timerOf nixosOut).timerConfig.OnBootSec == "1min")
     "expected OnUnitActiveSec to be receiver.interval in seconds, and OnBootSec to be the post-boot settle margin rather than a second copy of the interval")
 
+  # The switch under its own unit (receiver.switchUnit): the unit is declared on demand and
+  # survives the switch it performs, the receiver's activation verbs start and probe it, and
+  # none of this appears unless it is asked for.
+  (check "emission/nixos/switch-unit-is-on-demand-and-survives-its-own-switch"
+    (
+      let
+        out = evalWith "nixos" (lib.recursiveUpdate receiverFixture {
+          nixdeploy.receiver.switchUnit.enable = true;
+        });
+        unit = out.systemd.services."${unitName}-switch";
+        json = configJsonOf out;
+      in
+      !(unit ? wantedBy)
+      && unit.restartIfChanged == false
+      && unit.stopIfChanged == false
+      && unit.serviceConfig.Type == "oneshot"
+      && contains "switch -config" (toString unit.serviceConfig.ExecStart)
+      && contains "systemctl start --wait ${unitName}-switch.service" json.activation.supervisor
+      && contains "/run/nixos/start-list" json.activation.pending
+    )
+    "expected switchUnit.enable to declare an on-demand, restart-proof oneshot running `nixdeploy switch`, and the receiver's supervisor and pending verbs to name it")
+
+  (check "emission/nixos/no-switch-unit-and-no-extra-verbs-by-default"
+    (!(nixosOut.systemd.services ? "${unitName}-switch")
+      && !(nixosConfig.activation ? supervisor)
+      && !(nixosConfig.activation ? pending))
+    "expected a receiver without switchUnit.enable to render no switch unit and neither supervisor nor pending")
+
   # The negative that makes every positive above mean something: with the receiver off, the
   # module must add nothing at all to this machine -- no unit, no timer, no nix.conf setting.
   (check "emission/nixos/emits-nothing-when-the-receiver-is-disabled"

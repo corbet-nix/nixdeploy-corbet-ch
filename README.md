@@ -144,6 +144,8 @@ A standalone Home Manager configuration composes
 | `nixdeploy.receiver.job` | `attrs`, read-only | derived | The scheduled job: `name`, `description`, `argv`, `intervalSeconds`, `notify`. |
 | `nixdeploy.receiver.interval` | `ints.positive` | `3600` | Seconds between checks when no event channel is configured. |
 | `nixdeploy.receiver.healthGate` | `listOf str` | `[ ]` | Commands that must exit zero after activation; the list is read from the target closure's own shipped config. |
+| `nixdeploy.receiver.switchUnit.enable` | `bool` | `false` | Run every state-changing switch under its own on-demand unit (`nixdeploy-receiver-switch`) instead of as a child of the receiver, journaling the transition first. Stopping the receiver then never kills a half-done switch, and an unfinished transition (or a `/run/nixos/*-list` a cut-short switch left behind) is completed by the next run before any other target. `nixos` backend only. |
+| `nixdeploy.receiver.switchUnit.name` | `str`, read-only | `"nixdeploy-receiver-switch"` | Name of that unit. |
 | `nixdeploy.receiver.retryFailedActivation` | `bool` | `true` | Retry one failed activation before keeping the target pinned. |
 
 `buildLocality` defaults to `"local"` when `backend = "nix-darwin"`, otherwise to
@@ -190,6 +192,8 @@ the defaults; the adapter applies the effective values.
 | `...activation.activate` | `str` | required | Command that makes the machine become the given closure. |
 | `...activation.currentPath` | `str` | required | Command printing the store path the machine is running now. |
 | `...activation.rollback` | `nullOr str` | `null` | Command returning the machine to the exact previous closure; `null` means rollback is unavailable. |
+| `...activation.supervisor` | `nullOr str` | `null` | Command that runs the switch under a unit of its own and returns when it ended; set by the `nixos` adapter when `switchUnit.enable`. |
+| `...activation.pending` | `nullOr str` | `null` | Probe (exit 0 = an interrupted switch left work behind); set by the `nixos` adapter when `switchUnit.enable`. |
 | `...activation.preflight` | `nullOr str` | `null` | Side-effect-free dry-activation command; `null` means the backend cannot predict unit changes. |
 | `...activation.schedule` | `function → attrs` | supplied by adapter | Turns the receiver job into the backend's periodic unit. |
 | `...activation.nixSettings` | `function → attrs` | supplied by adapter | Applies the two memory knobs to the machine's Nix configuration. |
@@ -287,6 +291,7 @@ signature) and the schema-v4 signed envelope. `receive` exit codes are
   receiver config into the closure (`nixdeploy-receiver.json`;
   `bin/nixdeploy-receiver.json` on system-manager), and the receiver reads
   `healthGate` from there.
+- **Transitions are journaled.** Before it changes anything the receiver records the target, predecessor and phase in `transition-<plane>.json` in `stateDirectory`; an unfinished journal is finished forward at the start of the next run, before any publication is read. With `switchUnit.enable` the switch itself runs under its own unit.
 - **Rejected targets are pinned.** A target that partially activated or failed
   its health gate is recorded as `rejected-target-<plane>.json` (mode `0600`)
   before rollback and is not re-activated on later ticks.

@@ -248,6 +248,13 @@ in
     }))
     "a receiver told where its manifest is by `sources` alone should build, but it did not")
 
+  (check "assertions/switch-unit-is-nixos-only"
+    (buildFails (lib.recursiveUpdate validReceiver {
+      nixdeploy.receiver.switchUnit.enable = true;
+      nixdeploy.backend = "system-manager";
+    }))
+    "expected switchUnit.enable on a non-nixos backend to fail the build")
+
   # --- the module must load under all four backend values on its own, with the receiver and
   #     publisher both off -- merely stating a backend must never touch a primitive only one
   #     of the four targets actually have. Each of these composes ONLY nixdeployModule
