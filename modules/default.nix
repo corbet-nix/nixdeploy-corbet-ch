@@ -140,7 +140,8 @@ let
         description = ''
           Command that exits zero when an interrupted switch has left work behind (on NixOS: the
           start, restart or reload list a `switch-to-configuration` that did not finish leaves
-          in `/run/nixos`). The receiver then completes that switch -- the active closure is
+          in `/run/nixos`, and exit 75 while a switch is running right now, which the receiver
+          holds for). The receiver then completes that switch -- the active closure is
           activated again and judged by its own gate -- before it accepts any target. `null`
           means this backend cannot tell.
         '';

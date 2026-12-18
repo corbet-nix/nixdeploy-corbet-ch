@@ -528,7 +528,7 @@ in
       && unit.serviceConfig.Type == "oneshot"
       && contains "switch -config" (toString unit.serviceConfig.ExecStart)
       && contains "systemctl start --wait ${unitName}-switch.service" json.activation.supervisor
-      && contains "/run/nixos/start-list" json.activation.pending
+      && contains "nixdeploy-nixos-pending-switch" json.activation.pending
     )
     "expected switchUnit.enable to declare an on-demand, restart-proof oneshot running `nixdeploy switch`, and the receiver's supervisor and pending verbs to name it")
 

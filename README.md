@@ -201,7 +201,7 @@ the defaults; the adapter applies the effective values.
 | `...activation.rollback` | `nullOr str` | `null` | Command returning the machine to the exact previous closure; `null` means rollback is unavailable. |
 | `...activation.selectedExitCodes` | `listOf int` | `[ ]` | Exit codes of `activate` that mean "target selected, some jobs failed"; with a contract the machine is then judged by it instead of rolled back. The `nixos` adapter sets `[ 4 ]` when a contract is declared. |
 | `...activation.supervisor` | `nullOr str` | `null` | Command that runs the switch under a unit of its own and returns when it ended; set by the `nixos` adapter when `switchUnit.enable`. |
-| `...activation.pending` | `nullOr str` | `null` | Probe (exit 0 = an interrupted switch left work behind); set by the `nixos` adapter when `switchUnit.enable`. |
+| `...activation.pending` | `nullOr str` | `null` | Probe: exit 0 = an interrupted switch left work behind, 75 = a switch is running right now (the receiver holds), anything else = nothing pending. The `nixos` adapter sets it when `switchUnit.enable`: non-empty `/run/nixos/*-list` and ng's own lock (`modules/adapters/pending-switch.nix`). |
 | `...activation.preflight` | `nullOr str` | `null` | Side-effect-free dry-activation command; `null` means the backend cannot predict unit changes. |
 | `...activation.schedule` | `function → attrs` | supplied by adapter | Turns the receiver job into the backend's periodic unit. |
 | `...activation.nixSettings` | `function → attrs` | supplied by adapter | Applies the two memory knobs to the machine's Nix configuration. |

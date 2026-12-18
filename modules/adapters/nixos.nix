@@ -71,6 +71,7 @@
 let
   cfg = config.nixdeploy;
   tolerateScript = import ./tolerate-failed-units.nix { inherit pkgs; };
+  pendingSwitch = import ./pending-switch.nix { inherit pkgs; };
   userManagers = import ./user-managers.nix { inherit pkgs; };
   tolerateRe = lib.concatStringsSep "|" cfg.nixos.tolerateFailedUnits;
 
@@ -312,7 +313,7 @@ in
           else [ ];
         pending =
           if cfg.receiver.switchUnit.enable
-          then "${pkgs.runtimeShell} -c 'test -e /run/nixos/start-list || test -e /run/nixos/restart-list || test -e /run/nixos/reload-list'"
+          then "${pendingSwitch}"
           else null;
       };
 

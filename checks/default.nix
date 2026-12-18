@@ -75,6 +75,12 @@ in
     else
       pkgs.runCommand "nixdeploy-tolerate-failed-units-linux-only" { } "touch $out";
 
+  pending-switch =
+    if pkgs.stdenv.hostPlatform.isLinux then
+      import ./pending-switch.nix { inherit pkgs; }
+    else
+      pkgs.runCommand "nixdeploy-pending-switch-linux-only" { } "touch $out";
+
   user-managers =
     if pkgs.stdenv.hostPlatform.isLinux then
       import ./user-managers.nix { inherit pkgs; }
