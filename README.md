@@ -160,6 +160,7 @@ A standalone Home Manager configuration composes
 | `nixdeploy.receiver.transition.needs` | `nullOr str` | `null` | What an operator must do or wait for when it cannot complete. |
 | `nixdeploy.receiver.switchUnit.enable` | `bool` | `false` | Run every state-changing switch under its own on-demand unit (`nixdeploy-receiver-switch`) instead of as a child of the receiver, journaling the transition first. Stopping the receiver then never kills a half-done switch, and an unfinished transition (or a `/run/nixos/*-list` a cut-short switch left behind) is completed by the next run before any other target. `nixos` backend only. |
 | `nixdeploy.receiver.switchUnit.name` | `str`, read-only | `"nixdeploy-receiver-switch"` | Name of that unit. |
+| `nixdeploy.receiver.gateDeadlineSeconds` | `ints.positive` | `600` | One deadline for the whole health gate (commands and contract). A probe still running is killed and the gate fails with "timed out" naming the step. |
 | `nixdeploy.receiver.retryFailedActivation` | `bool` | `true` | Retry one failed activation before keeping the target pinned. |
 
 `buildLocality` defaults to `"local"` when `backend = "nix-darwin"`, otherwise to

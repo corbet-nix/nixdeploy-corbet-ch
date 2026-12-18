@@ -354,6 +354,7 @@ let
     holdOnStop = cfg.receiver.holdOnStop;
     healthGate = cfg.receiver.healthGate;
     retryFailedActivation = cfg.receiver.retryFailedActivation;
+    gateDeadlineSeconds = cfg.receiver.gateDeadlineSeconds;
     nixBinary = cfg.receiver.nixBinary;
   }
   // optionalAttrs contractDeclared {
@@ -1270,6 +1271,19 @@ in
           default = "${receiverName}-switch";
           description = "Name of the switch unit (without `.service`).";
         };
+      };
+
+      gateDeadlineSeconds = mkOption {
+        type = types.ints.positive;
+        default = 600;
+        description = ''
+          One deadline, in seconds, for the whole health gate of a target: its `healthGate`
+          commands and its contract (probes, settle and stable waits). A probe still running when
+          it passes is killed and the gate FAILS with "timed out ... while <step>"; the transition
+          journal keeps the same words. Without a bound a hung probe holds the receiver run, and
+          its lock, forever (the receiver unit has no start timeout on purpose: a timeout that
+          kills a switch half way is worse than a slow one).
+        '';
       };
 
       retryFailedActivation = mkOption {
