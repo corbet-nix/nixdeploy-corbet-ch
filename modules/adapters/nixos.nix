@@ -308,7 +308,7 @@ in
         selectedExitCodes =
           let c = cfg.receiver.contract; in
           if c.mounts != [ ] || c.services != { } || c.mustReturn != [ ] || c.baseline != [ ]
-            || c.readiness != [ ] || c.deferred != [ ]
+            || c.readiness != [ ] || c.deferred != [ ] || c.informational != [ ]
           then [ 4 ]
           else [ ];
         pending =

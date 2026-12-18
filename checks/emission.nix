@@ -552,6 +552,7 @@ in
             baseline = [ "sshd.service" ];
             readiness = [ "/nix/store/00000000000000000000000000000000-example/bin/ready" ];
             deferred = [ "delivery-time.service" ];
+            informational = [ "noisy.service" ];
           };
         });
         c = (configJsonOf out).contract;
@@ -560,6 +561,7 @@ in
       && c.mustReturn == [ "writer.service" ]
       && c.baseline == [ "sshd.service" ]
       && c.deferred == [ "delivery-time.service" ]
+      && c.informational == [ "noisy.service" ]
       && c.services == [
         { unit = "db.service"; state = "active"; }
         { unit = "old.service"; state = "inactive"; }

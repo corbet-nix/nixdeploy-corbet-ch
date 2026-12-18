@@ -305,9 +305,10 @@ let
   contract = cfg.receiver.contract;
   contractDeclared =
     contract.mounts != [ ] || contract.services != { } || contract.mustReturn != [ ]
-    || contract.baseline != [ ] || contract.readiness != [ ] || contract.deferred != [ ];
+    || contract.baseline != [ ] || contract.readiness != [ ] || contract.deferred != [ ]
+    || contract.informational != [ ];
   contractConfig = {
-    inherit (contract) mounts mustReturn baseline readiness deferred;
+    inherit (contract) mounts mustReturn baseline readiness deferred informational;
     services = lib.mapAttrsToList (unit: state: { inherit unit state; }) contract.services;
   }
   // filterAttrs (_: v: v != null) {
@@ -1094,6 +1095,19 @@ in
           description = ''
             Commands (an absolute path and fixed arguments, no shell) that must exit zero: the
             readiness of what the activation changed.
+          '';
+        };
+
+        informational = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = ''
+            Units whose failure during a switch is expected and only reported. The receiver
+            snapshots the failed units when it decides a transition; a unit that is failed
+            afterwards and was not failed before is a failure of THAT switch and fails the gate,
+            unless it is named in this contract (then its own state is judged), `deferred`, or
+            listed here. Failures that were already there are only reported
+            (`contract-<plane>.json`, the `nixdeploy_contract_notes` metric).
           '';
         };
 
