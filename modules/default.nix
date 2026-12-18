@@ -308,7 +308,7 @@ let
     || contract.baseline != [ ] || contract.readiness != [ ] || contract.deferred != [ ]
     || contract.informational != [ ];
   contractConfig = {
-    inherit (contract) mounts mustReturn baseline readiness deferred informational;
+    inherit (contract) mounts mustReturn baseline readiness deferred informational settleSeconds;
     services = lib.mapAttrsToList (unit: state: { inherit unit state; }) contract.services;
   }
   // filterAttrs (_: v: v != null) {
@@ -1160,6 +1160,17 @@ in
           description = ''
             Commands (an absolute path and fixed arguments, no shell) that must exit zero: the
             readiness of what the activation changed.
+          '';
+        };
+
+        settleSeconds = mkOption {
+          type = types.ints.unsigned;
+          default = 60;
+          description = ''
+            How long, at most, a unit that is still `activating` when the switch returns (a slow
+            start, an auto-restart waiting out its delay) is given to become active before the
+            contract judges it. One bound for the whole judgement. 0 judges at once. A unit that
+            does not settle in time still fails the gate.
           '';
         };
 
