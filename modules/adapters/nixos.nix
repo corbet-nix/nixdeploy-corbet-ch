@@ -353,6 +353,17 @@ in
           restartIfChanged = false;
           stopIfChanged = false;
 
+          # Those two only protect it against CHANGE. A publication that turns `switchUnit` off, or
+          # renames the receiver (the unit name derives from it), REMOVES the unit, and
+          # switch-to-configuration stops every removed active unit unless `X-StopOnRemoval=false`:
+          # the switch would kill itself between its stop and start phases. And a plain
+          # `systemctl stop` of the unit mid-switch is refused; `systemctl kill` stays the explicit
+          # escape for an operator who means it.
+          unitConfig = {
+            "X-StopOnRemoval" = false;
+            RefuseManualStop = true;
+          };
+
           serviceConfig = {
             Type = "oneshot";
             StateDirectory = "nixdeploy";

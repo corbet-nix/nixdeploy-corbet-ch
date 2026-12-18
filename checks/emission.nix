@@ -521,6 +521,10 @@ in
       !(unit ? wantedBy)
       && unit.restartIfChanged == false
       && unit.stopIfChanged == false
+      # A target that disables or renames the switch unit REMOVES it: switch-to-configuration
+      # stops every removed unit unless it says otherwise, and this one is running the switch.
+      && unit.unitConfig."X-StopOnRemoval" == false
+      && unit.unitConfig.RefuseManualStop == true
       && unit.serviceConfig.Type == "oneshot"
       && contains "switch -config" (toString unit.serviceConfig.ExecStart)
       && contains "systemctl start --wait ${unitName}-switch.service" json.activation.supervisor
