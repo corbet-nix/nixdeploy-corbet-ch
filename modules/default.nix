@@ -1227,7 +1227,8 @@ in
           description = ''
             Prints the machine's failed units, one per line, unit name first. When set, the
             failed units outside the contract are reported in `contract-<plane>.json` (and
-            never judged); the NixOS adapter defaults it to `systemctl list-units --failed`.
+            never judged); the NixOS adapter defaults it to `systemctl list-units --state=failed,auto-restart`
+            (a service that crash-loops sits in `activating (auto-restart)`, which `--failed` does not list).
           '';
         };
       };

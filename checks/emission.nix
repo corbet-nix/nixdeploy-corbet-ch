@@ -570,7 +570,7 @@ in
       ]
       && contains "systemctl show --property ActiveState --value" c.stateCommand
       && contains "systemctl start" c.startCommand
-      && contains "list-units --failed" c.failedCommand
+      && contains "list-units --state=failed,auto-restart" c.failedCommand
       && (configJsonOf out).activation.selectedExitCodes == [ 4 ]
     )
     "expected the contract in the rendered config as src/contract.rs reads it, with the NixOS adapter's systemd commands and selectedExitCodes = [ 4 ]")
