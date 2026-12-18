@@ -977,13 +977,17 @@ in
           default = [ ];
           example = [ "https://origin.example.org/stable.json" "file:///var/lib/origin/stable.json" ];
           description = ''
-            Where the signed publication can be read, in order of preference: an http(s) URL, a
-            `file://` URL or an absolute path. The receiver tries them in order; the first source
-            whose bytes fetch AND verify decides, and a source that is reachable but serves bytes
-            that do not verify is skipped like an unreachable one. A machine that must be able to
-            receive its own repair lists a local file here beside the network source, so the repair
-            does not depend on a service that the repaired change may have taken down. Every source
-            is verified against `publicKey` exactly alike; a file source has no more authority than
+            Where the signed publication can be read: an http(s) URL, a `file://` URL or an
+            absolute path. The receiver reads and verifies EVERY source and the newest
+            verifying publication decides (highest pointer generation, then latest
+            `publishedAt`); the order only breaks a tie. A source that cannot be read or does
+            not verify is skipped. A stale but validly signed source (a mirror, an old copy of
+            the origin directory) therefore cannot downgrade the machine or stop its
+            convergence. A machine that must be able to receive its own repair lists a local
+            file here beside the network source, so the repair does not depend on a service that
+            the repaired change may have taken down; that file must be writable by root only
+            (and read-only wherever the cluster mounts it). Every source is verified against
+            `publicKey` exactly alike; a file source has no more authority than
             a URL. A schema-v3 manifest reads its detached signature from `<source>.sig`.
           '';
         };

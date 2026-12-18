@@ -185,7 +185,7 @@ A standalone Home Manager configuration composes
 | Option | Type | Default | Purpose |
 |---|---|---|---|
 | `nixdeploy.receiver.manifest.url` | `str` | `""` | Where the receiver fetches the signed manifest or release envelope (the single-source spelling; `sources` wins when set). |
-| `nixdeploy.receiver.manifest.sources` | `listOf str` | `[ ]` | Manifest sources in order of preference: http(s) URL, `file://` URL or absolute path. The first one whose bytes fetch and verify decides. List a local file beside the network source so a repair does not depend on a service the repaired change may have taken down. |
+| `nixdeploy.receiver.manifest.sources` | `listOf str` | `[ ]` | Manifest sources: http(s) URL, `file://` URL or absolute path. Every source is read and verified and the newest verifying publication decides (pointer generation, then `publishedAt`); the order only breaks a tie. List a local file beside the network source so a repair does not depend on a service the repaired change may have taken down. |
 | `nixdeploy.receiver.manifest.publicKey` | `str` | required | Key used to verify the signature before any named path is fetched. |
 
 ### `nixdeploy.receiver.activation`
