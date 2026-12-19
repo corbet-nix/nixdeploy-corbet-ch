@@ -14,7 +14,7 @@
 #     | awk -v a="nixdeploy-v$v-x86_64-unknown-linux-musl" '$2 == a || $2 == "*" a {print $1}')"
 { lib, stdenvNoCC, fetchurl }:
 let
-  version = "0.1.0";
+  version = "0.2.0";
   target = "x86_64-unknown-linux-musl";
 in
 stdenvNoCC.mkDerivation {
@@ -23,7 +23,7 @@ stdenvNoCC.mkDerivation {
 
   src = fetchurl {
     url = "https://git.corbet.ch/corbet-infra/cdpl/releases/download/v${version}/nixdeploy-v${version}-${target}";
-    hash = "sha256-gsNnQHLEihNs2XFg4Co9ddGtLW3YjPKLfYn/HKPp74k=";
+    hash = "sha256-5i7hLjia0IFNcZjOTiFwYbj5auX6uOjw7UUUEz+aZVs=";
   };
 
   dontUnpack = true;
