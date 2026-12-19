@@ -308,7 +308,7 @@ let
     || contract.baseline != [ ] || contract.readiness != [ ] || contract.deferred != [ ]
     || contract.informational != [ ];
   contractConfig = {
-    inherit (contract) mounts mustReturn baseline readiness deferred informational settleSeconds stableSeconds;
+    inherit (contract) mounts mustReturn baseline readiness deferred informational settleSeconds stableSeconds allowedRestarts noRestartUnits;
     services = lib.mapAttrsToList (unit: state: { inherit unit state; }) contract.services;
   }
   // filterAttrs (_: v: v != null) {
@@ -1185,9 +1185,32 @@ in
             After a unit that must run is active, how long it must STAY active, without
             restarting, before the contract passes it. A crash-looping service is `active` for a
             moment between its restarts, so a single glance (or the first `active` of the settle
-            wait) would pass it; a unit in `auto-restart`, or whose restart counter rises during
+            wait) would pass it; a unit that leaves `active`, or whose restart counter rises during
             this period, fails the gate. Needs the state command to print `systemctl show` form
             (the NixOS default does). 0 judges at the first sample.
+          '';
+        };
+
+        allowedRestarts = mkOption {
+          type = types.ints.unsigned;
+          default = 1;
+          description = ''
+            How many failed starts, each followed by a restart, a unit that must run may show
+            after the activation before it fails the gate (counted as a delta from the counter
+            read before the switch). Within it the unit gets the readiness window
+            (`settleSeconds`), must then stay active for `stableSeconds` and the `readiness`
+            commands must pass; the recovery is reported as a note. A recovered restart with no
+            `stableSeconds` or no `readiness` command fails the gate: nothing would prove it.
+          '';
+        };
+
+        noRestartUnits = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          example = [ "storage-writer.service" ];
+          description = ''
+            Critical units that allow no restart at all: their first failed start fails the
+            gate, whatever `allowedRestarts` says.
           '';
         };
 
@@ -1242,8 +1265,8 @@ in
           description = ''
             Prints the machine's failed units, one per line, unit name first. When set, the
             failed units outside the contract are reported in `contract-<plane>.json` (and
-            never judged); the NixOS adapter defaults it to `systemctl list-units --state=failed,auto-restart`
-            (a service that crash-loops sits in `activating (auto-restart)`, which `--failed` does not list).
+            never judged); the NixOS adapter defaults it to `systemctl list-units --state=failed,auto-restart,auto-restart-queued`
+            (a service that crash-loops sits in `activating (auto-restart)` (`auto-restart-queued` since systemd 254), which `--failed` does not list).
           '';
         };
       };

@@ -149,7 +149,9 @@ A standalone Home Manager configuration composes
 | `nixdeploy.receiver.contract.mustReturn` | `listOf str` | `[ ]` | Services the switch stops on the way that must be running again at the end. |
 | `nixdeploy.receiver.contract.baseline` | `listOf str` | `[ ]` | Indispensable units that must be active whatever the change touched. |
 | `nixdeploy.receiver.contract.readiness` | `listOf str` | `[ ]` | Commands that must exit zero: readiness of what changed. |
-| `nixdeploy.receiver.contract.stableSeconds` | `ints.unsigned` | `5` | After a must-run unit is active it must stay active, without restarting, this long; `auto-restart` or a rising `NRestarts` fails the gate (crash loops flicker `active`). |
+| `nixdeploy.receiver.contract.stableSeconds` | `ints.unsigned` | `5` | After a must-run unit is active it must stay active, without restarting, this long; leaving `active` or a rising restart counter in that period fails the gate (crash loops flicker `active`). |
+| `nixdeploy.receiver.contract.allowedRestarts` | `ints.unsigned` | `1` | Failed starts (each followed by a restart) a unit that must run may show before the gate fails; judged as a delta from the counter read before the switch. The unit gets the readiness window, must stay up for `stableSeconds` and pass `readiness`; the recovery is reported as a note. Fatal when `stableSeconds` or `readiness` is missing. |
+| `nixdeploy.receiver.contract.noRestartUnits` | `listOf str` | `[ ]` | Critical units that allow no restart: their first failed start fails the gate. |
 | `nixdeploy.receiver.contract.settleSeconds` | `ints.unsigned` | `60` | Bounded wait for units still `activating` when the switch returns, before they are judged. |
 | `nixdeploy.receiver.contract.informational` | `listOf str` | `[ ]` | Units whose failure during a switch is expected and only reported. Any OTHER unit the switch itself fails (failed after, not before) fails the gate. |
 | `nixdeploy.receiver.contract.deferred` | `listOf str` | `[ ]` | Units that depend on something the activation restarts: started once the rest holds, each reporting its own result, never judged. |

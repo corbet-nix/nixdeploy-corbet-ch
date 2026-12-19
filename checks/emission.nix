@@ -555,6 +555,8 @@ in
             informational = [ "noisy.service" ];
             settleSeconds = 90;
             stableSeconds = 7;
+            allowedRestarts = 2;
+            noRestartUnits = [ "db.service" ];
           };
         });
         c = (configJsonOf out).contract;
@@ -566,13 +568,15 @@ in
       && c.informational == [ "noisy.service" ]
       && c.settleSeconds == 90
       && c.stableSeconds == 7
+      && c.allowedRestarts == 2
+      && c.noRestartUnits == [ "db.service" ]
       && c.services == [
         { unit = "db.service"; state = "active"; }
         { unit = "old.service"; state = "inactive"; }
       ]
       && contains "systemctl show --property ActiveState,SubState,NRestarts" c.stateCommand
       && contains "systemctl start" c.startCommand
-      && contains "list-units --state=failed,auto-restart" c.failedCommand
+      && contains "list-units --state=failed,auto-restart,auto-restart-queued" c.failedCommand
       && (configJsonOf out).activation.selectedExitCodes == [ 4 ]
     )
     "expected the contract in the rendered config as src/contract.rs reads it, with the NixOS adapter's systemd commands and selectedExitCodes = [ 4 ]")

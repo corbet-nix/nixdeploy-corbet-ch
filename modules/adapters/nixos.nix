@@ -288,7 +288,7 @@ in
       nixdeploy.receiver.contract = {
         stateCommand = lib.mkDefault "${pkgs.systemd}/bin/systemctl show --property ActiveState,SubState,NRestarts";
         startCommand = lib.mkDefault "${pkgs.systemd}/bin/systemctl start";
-        failedCommand = lib.mkDefault "${pkgs.systemd}/bin/systemctl list-units --state=failed,auto-restart --plain --no-legend --no-pager";
+        failedCommand = lib.mkDefault "${pkgs.systemd}/bin/systemctl list-units --state=failed,auto-restart,auto-restart-queued --plain --no-legend --no-pager";
       };
 
       nixdeploy.receiver.activation = {
