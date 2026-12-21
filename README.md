@@ -42,8 +42,11 @@ gates and provider commands are inputs.
 | `nixosModules.nixdeploy`, `nixosModules.default` | The backend-neutral option surface (`modules/default.nix`). |
 | `nixosModules.backendAdapter` | The `nixos` activation adapter. |
 | `nixosModules.metrics` | The opt-in `nixdeploy.metrics` module for NixOS. |
+| `nixosModules.nudgeSender` | The opt-in `nixdeploy.nudge.sender` module for NixOS (`systemd.paths` watcher + UDP sender). |
+| `nixosModules.nudgeListener` | The opt-in `nixdeploy.nudge.listener` module for NixOS (socket-activated UDP listener). |
 | `systemManagerModules.nixdeploy`, `.default`, `.backendAdapter` | The same option surface and the `system-manager` adapter. |
 | `systemManagerModules.metrics` | The opt-in `nixdeploy.metrics` module for system-manager. |
+| `systemManagerModules.nudgeListener` | The opt-in `nixdeploy.nudge.listener` module for system-manager (socket-activated UDP listener). |
 | `homeManagerModules.nixdeploy`, `.default`, `.backendAdapter` | The same option surface and the `home-manager` adapter. |
 | `darwinModules.nixdeploy`, `.default`, `.backendAdapter` | The same option surface and the `nix-darwin` adapter. |
 | `backendAdapters.<name>` | The adapter files keyed by the exact `nixdeploy.backend` string: `nixos`, `system-manager`, `home-manager`, `nix-darwin`. |
@@ -51,6 +54,7 @@ gates and provider commands are inputs.
 | `lib.manifestSchema` | `lib/manifest.nix`: schema-v3 manifest validation and rendering. |
 | `lib.provisioning` | A function of `pkgs` returning `mkAdapter`, the factory for `nixdeploy.publisher.provisioning` entries. |
 | `lib.healthGate` | `plane` (the service-manager health gate, `lib/plane-health-gate.nix`) and `currentSystemDispatch` (resolving a plane's gate from the current generation, `lib/health-dispatch.nix`). |
+| `lib.nudge` | `mkSender` (`lib/nudge-send.nix`): bash-builtin `/dev/udp` advisory publication nudge sender builder. |
 | `packages.<system>.nixdeploy`, `.default` | The `nixdeploy` binary built by `package.nix`. |
 | `checks.<system>.*` | The eval and runtime checks described below. |
 | `formatter.<system>` | `nixpkgs-fmt`. |
@@ -316,13 +320,16 @@ signature) and the schema-v4 signed envelope. `receive` exit codes are
 | `system-manager-remote-realization` | The system-manager adapter substitutes an absent signed target with builders disabled and then registers and activates it inside a synthetic root. Linux only; a no-op elsewhere. |
 | `metrics-writer-shell` | The metrics writer wrappers exec their shell by absolute path and run under a bash-free `PATH`. Linux only; a no-op elsewhere. |
 | `health-gate` | The plane health gate against a scripted manager (boot-window polling, its bound, finished-manager refusal, per-backend targets) and the current-system dispatch across a generation swap, an unhealthy gate and a missing gate. Linux only; a no-op elsewhere. |
+| `nudge-sender` | Runs the UDP nudge sender under `env -i` against a loopback socket (payload `published`) and an unrouted RFC 5737 address (advisory exit `0`), and validates syntax and content of the NixOS and system-manager listener `ExecStart` scripts. Linux only; a no-op elsewhere. |
 
-`eval-tests` is assembled from `checks/assertions.nix`, `checks/emission.nix`
-and `checks/lib.nix`. The first evaluates a real NixOS configuration to enforce
-assertions and to read derived options. The second composes the real adapters
+`eval-tests` is assembled from `checks/assertions.nix`, `checks/metrics.nix`,
+`checks/nudge.nix`, `checks/emission.nix` and `checks/lib.nix`. The first
+evaluates a real NixOS configuration to enforce assertions and to read derived
+options. The second and third test the opt-in metrics and nudge modules across
+NixOS and a minimal system-manager shim. The fourth composes the real adapters
 and asserts the produced units, rendered config, Nix settings and closure links
 under all four backends (the NixOS and Home Manager cases also use their real
-evaluators). The third exercises `lib/delta.nix` and `lib/manifest.nix` as pure
+evaluators). The fifth exercises `lib/delta.nix` and `lib/manifest.nix` as pure
 values.
 
 The receiver and publisher binary is code of its own repository,

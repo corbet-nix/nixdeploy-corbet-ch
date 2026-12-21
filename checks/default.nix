@@ -28,11 +28,15 @@
 # behaviour is tested where it lives -- `cargo test` in the code repository corbet-infra/cdpl,
 # on every push there and before each release that package.nix fetches -- and
 # duplicating that here would only prove Nix can start a process.
-{ pkgs, lib, nixpkgs, home-manager, system, nixdeployModule, backendAdapters, metricsNixosModule, metricsSystemManagerModule, healthGate }:
+{ pkgs, lib, nixpkgs, home-manager, system, nixdeployModule, backendAdapters, metricsNixosModule, metricsSystemManagerModule, healthGate, nudgeLib, nudgeSenderModule, nudgeListenerNixosModule, nudgeListenerSystemManagerModule }:
 
 let
   metrics = import ./metrics.nix {
     inherit pkgs lib nixpkgs system nixdeployModule metricsNixosModule metricsSystemManagerModule;
+  };
+
+  nudge = import ./nudge.nix {
+    inherit pkgs lib nixpkgs system nudgeLib nudgeSenderModule nudgeListenerNixosModule nudgeListenerSystemManagerModule;
   };
 
   # Pure eval validation of the health-gate libraries (flake output lib.healthGate):
@@ -81,6 +85,7 @@ let
   results =
     import ./assertions.nix { inherit pkgs lib nixpkgs system nixdeployModule; }
     ++ metrics.results
+    ++ nudge.results
     ++ import ./emission.nix {
       inherit pkgs lib nixpkgs home-manager system nixdeployModule backendAdapters;
     }
@@ -201,4 +206,10 @@ in
       import ./health-gate.nix { inherit pkgs healthGate; }
     else
       pkgs.runCommand "nixdeploy-health-gate-linux-only" { } "touch $out";
+
+  nudge-sender =
+    if pkgs.stdenv.hostPlatform.isLinux then
+      nudge.senderCheck
+    else
+      pkgs.runCommand "nixdeploy-nudge-sender-linux-only" { } "touch $out";
 }

@@ -50,12 +50,16 @@
         # choice, and importing it suite-wide would make every receiver host
         # also choose a textfile collector layout it never asked for.
         metrics = ./modules/metrics-nixos.nix;
+        # Opt-in UDP publication nudge modules (not folded into `default`).
+        nudgeSender = ./modules/nudge-sender.nix;
+        nudgeListener = ./modules/nudge-listener-nixos.nix;
       };
       systemManagerModules = {
         nixdeploy = ./modules/default.nix;
         default = ./modules/default.nix;
         backendAdapter = ./modules/adapters/system-manager.nix;
         metrics = ./modules/metrics-system-manager.nix;
+        nudgeListener = ./modules/nudge-listener-system-manager.nix;
       };
       homeManagerModules = {
         nixdeploy = ./modules/default.nix;
@@ -111,6 +115,11 @@
         currentSystemDispatch = import ./lib/health-dispatch.nix;
       };
 
+      # Advisory UDP publication nudge sender builder (bash /dev/udp builtins only).
+      lib.nudge = {
+        mkSender = import ./lib/nudge-send.nix;
+      };
+
       # Only the systems the cdpl release ships a binary for (package.nix fetches it; nothing is compiled here).
       packages = lib.genAttrs [ "x86_64-linux" ] (system:
         let pkgs = pkgsFor system; in
@@ -127,6 +136,10 @@
           metricsNixosModule = self.nixosModules.metrics;
           metricsSystemManagerModule = self.systemManagerModules.metrics;
           healthGate = self.lib.healthGate;
+          nudgeLib = self.lib.nudge;
+          nudgeSenderModule = self.nixosModules.nudgeSender;
+          nudgeListenerNixosModule = self.nixosModules.nudgeListener;
+          nudgeListenerSystemManagerModule = self.systemManagerModules.nudgeListener;
           inherit (self) backendAdapters;
         });
 
