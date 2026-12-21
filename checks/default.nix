@@ -7,9 +7,14 @@
 #                   eval-config, forcing `system.build.toplevel` so `config.assertions` is
 #                   actually enforced, plus direct reads of derived options.
 #   metrics.nix     what the opt-in `nixdeploy.metrics` modules (NixOS and
-#                   system-manager) EMIT and REFUSE: units, tmpfile rules, the
-#                   node-exporter flag, and that the writer wrapper needs no
-#                   bare `bash` on PATH.
+#                   system-manager) EMIT and REFUSE: units, tmpfile rules and
+#                   the node-exporter flag, all at eval time. The one question
+#                   eval cannot answer without building -- that the writer
+#                   wrapper names its shell by absolute path and needs no bare
+#                   `bash` on PATH -- is the separate `metrics-writer-shell`
+#                   build check below, NOT a `builtins.readFile` in metrics.nix:
+#                   that would be import-from-derivation and break pure
+#                   evaluation (see emission.nix).
 #   emission.nix    what the module PRODUCES -- a scheduled unit, a rendered config file and
 #                   the Nix settings the memory ceilings land in, under each of the four
 #                   backends with their real adapters composed.
@@ -17,18 +22,22 @@
 #                   are public flake outputs (`lib.narinfoDelta`, `lib.manifestSchema`) and
 #                   were evaluated by nothing at all before this existed.
 #
-# Nothing here boots, activates or runs a generated script. The receiver binary's own
+# Nothing here boots or activates a generated script; the one script run at all is
+# the metrics writer wrapper against its dummy stub, to prove its shell line under a
+# bash-free PATH. The receiver binary's own
 # behaviour is tested where it lives -- `cargo test` in the code repository corbet-infra/cdpl,
 # on every push there and before each release that package.nix fetches -- and
 # duplicating that here would only prove Nix can start a process.
 { pkgs, lib, nixpkgs, home-manager, system, nixdeployModule, backendAdapters, metricsNixosModule, metricsSystemManagerModule }:
 
 let
+  metrics = import ./metrics.nix {
+    inherit pkgs lib nixpkgs system nixdeployModule metricsNixosModule metricsSystemManagerModule;
+  };
+
   results =
     import ./assertions.nix { inherit pkgs lib nixpkgs system nixdeployModule; }
-    ++ import ./metrics.nix {
-      inherit pkgs lib nixpkgs system nixdeployModule metricsNixosModule metricsSystemManagerModule;
-    }
+    ++ metrics.results
     ++ import ./emission.nix {
       inherit pkgs lib nixpkgs home-manager system nixdeployModule backendAdapters;
     }
@@ -47,6 +56,46 @@ let
   # expression under four names. A count comparison catches it for free.
   names = map (r: r.name) results;
   duplicated = lib.subtractLists (lib.unique names) names;
+
+  # Build-time half of the metrics checks: the built writer wrappers must
+  # name the shell by absolute path (`pkgs.runtimeShell`) and must run under
+  # a PATH holding no bare `bash` -- the systemd-service condition the
+  # REVIEW-1 fix exists for. This runs at BUILD time, never eval time:
+  # reading the built wrapper during evaluation would be
+  # import-from-derivation, breaking `nix flake show`, IFD-disabled callers
+  # and `--all-systems` evaluation. On non-Linux this is an empty touch: the
+  # eval family above is already Linux-only there, and the wrapper text is
+  # platform-independent shell either way.
+  metricsWriterShell =
+    if pkgs.stdenv.hostPlatform.isLinux then
+      pkgs.runCommand "nixdeploy-metrics-writer-shell"
+        { }
+        ''
+          fail() { echo "metrics-writer-shell FAILED: $1" >&2; exit 1; }
+
+          # The eval-time check this replaces asserted the wrapper text
+          # contained `exec ${pkgs.runtimeShell} ` and never `exec bash `;
+          # that exact assertion is kept, over the built files. Each wrapper
+          # is named literally in the build command so its derivation is a
+          # build input (a path reached only through an environment variable
+          # is not realised as a dependency).
+          for wrapper in ${metrics.writerPaths.nixos} ${metrics.writerPaths.system-manager}; do
+            grep -Fq "exec ${pkgs.runtimeShell} " "$wrapper" \
+              || fail "$wrapper does not exec ${pkgs.runtimeShell} by absolute path"
+            ! grep -Fq "exec bash " "$wrapper" \
+              || fail "$wrapper still execs bare bash"
+            # The runtime condition, not just the text: with no bash anywhere
+            # on PATH the wrapper must still reach the stub writer (exit 0,
+            # its arguments forwarded). A regression to bare `exec bash`
+            # dies 127 here.
+            env -i PATH=${pkgs.coreutils}/bin "$wrapper" host-a / nixos /tmp/state.json /tmp/out.prom \
+              || fail "$wrapper failed under a bash-free PATH"
+          done
+          echo "both metrics writer wrappers exec an absolute shell and run without bash on PATH"
+          touch $out
+        ''
+    else
+      pkgs.runCommand "nixdeploy-metrics-writer-shell-linux-only" { } "touch $out";
 in
 {
   eval-tests =
@@ -75,6 +124,8 @@ in
           echo "all $passedCount nixdeploy eval tests passed"
           touch $out
         '';
+
+  metrics-writer-shell = metricsWriterShell;
 
   tolerate-failed-units =
     if pkgs.stdenv.hostPlatform.isLinux then
