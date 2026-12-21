@@ -17,11 +17,14 @@
 # behaviour is tested where it lives -- `cargo test` in the code repository corbet-infra/cdpl,
 # on every push there and before each release that package.nix fetches -- and
 # duplicating that here would only prove Nix can start a process.
-{ pkgs, lib, nixpkgs, home-manager, system, nixdeployModule, backendAdapters }:
+{ pkgs, lib, nixpkgs, home-manager, system, nixdeployModule, backendAdapters, metricsNixosModule, metricsSystemManagerModule }:
 
 let
   results =
     import ./assertions.nix { inherit pkgs lib nixpkgs system nixdeployModule; }
+    ++ import ./metrics.nix {
+      inherit pkgs lib nixpkgs system nixdeployModule metricsNixosModule metricsSystemManagerModule;
+    }
     ++ import ./emission.nix {
       inherit pkgs lib nixpkgs home-manager system nixdeployModule backendAdapters;
     }
@@ -44,7 +47,7 @@ in
 {
   eval-tests =
     if !pkgs.stdenv.hostPlatform.isLinux then
-      # The module tests evaluate NixOS (systemd) configurations: Linux only.
+    # The module tests evaluate NixOS (systemd) configurations: Linux only.
       pkgs.runCommand "nixdeploy-eval-tests-linux-only" { } "touch $out"
     else if duplicated != [ ]
     then
@@ -87,9 +90,10 @@ in
 
   system-manager-remote-realization =
     if pkgs.stdenv.hostPlatform.isLinux then
-      import ./system-manager-remote-realization.nix {
-        inherit pkgs lib nixdeployModule backendAdapters;
-      }
+      import ./system-manager-remote-realization.nix
+        {
+          inherit pkgs lib nixdeployModule backendAdapters;
+        }
     else
       pkgs.runCommand "nixdeploy-system-manager-remote-realization-linux-only" { } "touch $out";
 }

@@ -46,11 +46,16 @@
         nixdeploy = ./modules/default.nix;
         default = ./modules/default.nix;
         backendAdapter = ./modules/adapters/nixos.nix;
+        # Opt-in, not folded into `default`: a metrics module is a monitoring
+        # choice, and importing it suite-wide would make every receiver host
+        # also choose a textfile collector layout it never asked for.
+        metrics = ./modules/metrics-nixos.nix;
       };
       systemManagerModules = {
         nixdeploy = ./modules/default.nix;
         default = ./modules/default.nix;
         backendAdapter = ./modules/adapters/system-manager.nix;
+        metrics = ./modules/metrics-system-manager.nix;
       };
       homeManagerModules = {
         nixdeploy = ./modules/default.nix;
@@ -110,6 +115,8 @@
           pkgs = pkgsFor system;
           inherit lib nixpkgs home-manager system;
           nixdeployModule = self.nixosModules.nixdeploy;
+          metricsNixosModule = self.nixosModules.metrics;
+          metricsSystemManagerModule = self.systemManagerModules.metrics;
           inherit (self) backendAdapters;
         });
 
