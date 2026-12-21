@@ -53,6 +53,9 @@
         # Opt-in UDP publication nudge modules (not folded into `default`).
         nudgeSender = ./modules/nudge-sender.nix;
         nudgeListener = ./modules/nudge-listener-nixos.nix;
+        # Opt-in, not folded into `default`: pokes the local receiver and
+        # optional LXC-container receivers when the signed channel changes.
+        poke = ./modules/poke.nix;
       };
       systemManagerModules = {
         nixdeploy = ./modules/default.nix;
@@ -140,6 +143,7 @@
           nudgeSenderModule = self.nixosModules.nudgeSender;
           nudgeListenerNixosModule = self.nixosModules.nudgeListener;
           nudgeListenerSystemManagerModule = self.systemManagerModules.nudgeListener;
+          pokeModule = self.nixosModules.poke;
           inherit (self) backendAdapters;
         });
 

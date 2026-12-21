@@ -44,6 +44,7 @@ gates and provider commands are inputs.
 | `nixosModules.metrics` | The opt-in `nixdeploy.metrics` module for NixOS. |
 | `nixosModules.nudgeSender` | The opt-in `nixdeploy.nudge.sender` module for NixOS (`systemd.paths` watcher + UDP sender). |
 | `nixosModules.nudgeListener` | The opt-in `nixdeploy.nudge.listener` module for NixOS (socket-activated UDP listener). |
+| `nixosModules.poke` | The opt-in `nixdeploy.poke` module for NixOS (local receiver poke and LXC target pokes via `systemd.paths`). |
 | `systemManagerModules.nixdeploy`, `.default`, `.backendAdapter` | The same option surface and the `system-manager` adapter. |
 | `systemManagerModules.metrics` | The opt-in `nixdeploy.metrics` module for system-manager. |
 | `systemManagerModules.nudgeListener` | The opt-in `nixdeploy.nudge.listener` module for system-manager (socket-activated UDP listener). |
@@ -239,6 +240,28 @@ the defaults; the adapter applies the effective values.
 | `...provisioning.<name>.reimage` | `str` | required | Command receiving role, artifact store path and image reference. |
 | `...provisioning.<name>.imageRef` | `nullOr str` | `null` | Command printing the provider's current image reference; reserved and currently uncalled. |
 
+### `nixdeploy.poke`
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `nixdeploy.poke.enable` | `bool` | `false` | Start the local receiver when the signed channel file changes. |
+| `nixdeploy.poke.channel` | `str` | `""` | Local signed channel file atomically replaced by the publisher on each publication. |
+| `nixdeploy.poke.unitName` | `str` | `"nixdeploy-poke"` | Base name of the local systemd path and oneshot service units. |
+| `nixdeploy.poke.receiverService` | `str` | `"nixdeploy-receiver.service"` | Receiver service unit started when the channel changes. |
+| `nixdeploy.poke.receiverTimer` | `str` | `"nixdeploy-receiver.timer"` | Receiver timer unit checked when `requireActiveTimer` is enabled. |
+| `nixdeploy.poke.requireActiveTimer` | `bool` | `true` | Exit 0 without starting the receiver when the receiver timer is not active. |
+| `nixdeploy.poke.lockFile` | `nullOr str` | `null` | Optional lock file held via `flock` across the inhibit check and receiver run. |
+| `nixdeploy.poke.inhibitFiles` | `listOf str` | `[ ]` | If any listed path exists (checked under `lockFile` when set), exit 0 without starting the receiver. |
+| `nixdeploy.poke.systemctlPath` | `str` | `"${pkgs.systemd}/bin/systemctl"` | Absolute path to `systemctl` (overridable for offline behavioural tests). |
+| `nixdeploy.poke.package` | `package` (read-only) | built local poke app | Built local poke shell application. |
+| `nixdeploy.poke.lxcTargets.<name>.container` | `str` | `<name>` | Container name passed to `lxc-attach -n`. |
+| `nixdeploy.poke.lxcTargets.<name>.unitName` | `str` | `"<name>-receiver-poke"` | Base name of this target's systemd path and oneshot service units. |
+| `nixdeploy.poke.lxcTargets.<name>.channel` | `str` | `nixdeploy.poke.channel` | Channel file watched for this target. |
+| `nixdeploy.poke.lxcTargets.<name>.lxcPath` | `str` (required) | — | Container root path passed to `lxc-attach -P`. |
+| `nixdeploy.poke.lxcTargets.<name>.receiverService` | `str` | `"nixdeploy-receiver.service"` | Service unit started inside the container when the channel changes. |
+| `nixdeploy.poke.lxcTargets.<name>.startSystemReceiver` | `bool` | `true` | Start the receiver in the container's system manager via `lxc-attach`. |
+| `nixdeploy.poke.lxcTargets.<name>.users` | `listOf attrs { name; uid; }` | `[ ]` | User planes whose user-manager receiver is started inside the container. |
+
 ### `nixdeploy.nixos`
 
 | Option | Type | Default | Purpose |
@@ -321,15 +344,16 @@ signature) and the schema-v4 signed envelope. `receive` exit codes are
 | `metrics-writer-shell` | The metrics writer wrappers exec their shell by absolute path and run under a bash-free `PATH`. Linux only; a no-op elsewhere. |
 | `health-gate` | The plane health gate against a scripted manager (boot-window polling, its bound, finished-manager refusal, per-backend targets) and the current-system dispatch across a generation swap, an unhealthy gate and a missing gate. Linux only; a no-op elsewhere. |
 | `nudge-sender` | Runs the UDP nudge sender under `env -i` against a loopback socket (payload `published`) and an unrouted RFC 5737 address (advisory exit `0`), and validates syntax and content of the NixOS and system-manager listener `ExecStart` scripts. Linux only; a no-op elsewhere. |
+| `poke-behavior` | Runs the built `nixdeploy-poke` binary against a scripted mock `systemctl` (inhibit file, inactive timer, single start, in-flight re-trigger, failed receiver run) and validates the LXC poke wrappers' syntax and `lxc-attach` lines. Linux only; a no-op elsewhere. |
 
 `eval-tests` is assembled from `checks/assertions.nix`, `checks/metrics.nix`,
-`checks/nudge.nix`, `checks/emission.nix` and `checks/lib.nix`. The first
+`checks/nudge.nix`, `checks/poke.nix`, `checks/emission.nix` and `checks/lib.nix`. The first
 evaluates a real NixOS configuration to enforce assertions and to read derived
-options. The second and third test the opt-in metrics and nudge modules across
-NixOS and a minimal system-manager shim. The fourth composes the real adapters
+options. The second, third and fourth test the opt-in metrics, nudge and poke modules across
+NixOS and a minimal system-manager shim. The fifth composes the real adapters
 and asserts the produced units, rendered config, Nix settings and closure links
 under all four backends (the NixOS and Home Manager cases also use their real
-evaluators). The fifth exercises `lib/delta.nix` and `lib/manifest.nix` as pure
+evaluators). The sixth exercises `lib/delta.nix` and `lib/manifest.nix` as pure
 values.
 
 The receiver and publisher binary is code of its own repository,
