@@ -41,19 +41,21 @@ gates and provider commands are inputs.
 |---|---|
 | `nixosModules.nixdeploy`, `nixosModules.default` | The backend-neutral option surface (`modules/default.nix`). |
 | `nixosModules.backendAdapter` | The `nixos` activation adapter. |
+| `nixosModules.metrics` | The opt-in `nixdeploy.metrics` module for NixOS. |
 | `systemManagerModules.nixdeploy`, `.default`, `.backendAdapter` | The same option surface and the `system-manager` adapter. |
+| `systemManagerModules.metrics` | The opt-in `nixdeploy.metrics` module for system-manager. |
 | `homeManagerModules.nixdeploy`, `.default`, `.backendAdapter` | The same option surface and the `home-manager` adapter. |
 | `darwinModules.nixdeploy`, `.default`, `.backendAdapter` | The same option surface and the `nix-darwin` adapter. |
 | `backendAdapters.<name>` | The adapter files keyed by the exact `nixdeploy.backend` string: `nixos`, `system-manager`, `home-manager`, `nix-darwin`. |
 | `lib.narinfoDelta` | `lib/delta.nix`: narinfo parsing, size summation and the ceiling decision. |
 | `lib.manifestSchema` | `lib/manifest.nix`: schema-v3 manifest validation and rendering. |
 | `lib.provisioning` | A function of `pkgs` returning `mkAdapter`, the factory for `nixdeploy.publisher.provisioning` entries. |
+| `lib.healthGate` | `plane` (the service-manager health gate, `lib/plane-health-gate.nix`) and `currentSystemDispatch` (resolving a plane's gate from the current generation, `lib/health-dispatch.nix`). |
 | `packages.<system>.nixdeploy`, `.default` | The `nixdeploy` binary built by `package.nix`. |
-| `devShells.<system>.default` | A development shell with the package's build inputs. |
 | `checks.<system>.*` | The eval and runtime checks described below. |
 | `formatter.<system>` | `nixpkgs-fmt`. |
 
-`<system>` is one of `x86_64-linux`, `aarch64-linux` or `aarch64-darwin`.
+`<system>` is one of `x86_64-linux` or `aarch64-darwin`.
 
 ## Minimal usage
 
@@ -312,6 +314,8 @@ signature) and the schema-v4 signed envelope. `receive` exit codes are
 | `user-managers` | The user-manager switch/snapshot wrapper: exit status, live stderr, snapshot contents, and behaviour without a writable log. Linux only; a no-op elsewhere. |
 | `home-manager-foreign-nix-path` | A Home Manager activation succeeds in finding the configured `nixBinary`'s tools when the user manager's `PATH` contains no Nix. |
 | `system-manager-remote-realization` | The system-manager adapter substitutes an absent signed target with builders disabled and then registers and activates it inside a synthetic root. Linux only; a no-op elsewhere. |
+| `metrics-writer-shell` | The metrics writer wrappers exec their shell by absolute path and run under a bash-free `PATH`. Linux only; a no-op elsewhere. |
+| `health-gate` | The plane health gate against a scripted manager (boot-window polling, its bound, finished-manager refusal, per-backend targets) and the current-system dispatch across a generation swap, an unhealthy gate and a missing gate. Linux only; a no-op elsewhere. |
 
 `eval-tests` is assembled from `checks/assertions.nix`, `checks/emission.nix`
 and `checks/lib.nix`. The first evaluates a real NixOS configuration to enforce

@@ -102,6 +102,15 @@
         inherit (pkgs) lib;
       };
 
+      # The plane health gate ("the service manager's healthy target is active", waiting out
+      # the boot window while the manager is still starting) and the current-system dispatch
+      # that resolves a plane's gate from the now-current generation. Both are factories of
+      # pkgs, like lib.provisioning, because they build scripts for whichever machine runs them.
+      lib.healthGate = {
+        plane = import ./lib/plane-health-gate.nix;
+        currentSystemDispatch = import ./lib/health-dispatch.nix;
+      };
+
       # Only the systems the cdpl release ships a binary for (package.nix fetches it; nothing is compiled here).
       packages = lib.genAttrs [ "x86_64-linux" ] (system:
         let pkgs = pkgsFor system; in
@@ -117,6 +126,7 @@
           nixdeployModule = self.nixosModules.nixdeploy;
           metricsNixosModule = self.nixosModules.metrics;
           metricsSystemManagerModule = self.systemManagerModules.metrics;
+          healthGate = self.lib.healthGate;
           inherit (self) backendAdapters;
         });
 

@@ -28,12 +28,55 @@
 # behaviour is tested where it lives -- `cargo test` in the code repository corbet-infra/cdpl,
 # on every push there and before each release that package.nix fetches -- and
 # duplicating that here would only prove Nix can start a process.
-{ pkgs, lib, nixpkgs, home-manager, system, nixdeployModule, backendAdapters, metricsNixosModule, metricsSystemManagerModule }:
+{ pkgs, lib, nixpkgs, home-manager, system, nixdeployModule, backendAdapters, metricsNixosModule, metricsSystemManagerModule, healthGate }:
 
 let
   metrics = import ./metrics.nix {
     inherit pkgs lib nixpkgs system nixdeployModule metricsNixosModule metricsSystemManagerModule;
   };
+
+  # Pure eval validation of the health-gate libraries (flake output lib.healthGate):
+  # every refused input is paired with a neighbouring accepted one, so a library that
+  # threw unconditionally could not pass. The behavioural half is the build-time
+  # `health-gate` check below -- reading a built gate here would be import-from-derivation.
+  healthGateCheck = name: ok: detail: { inherit name ok detail; };
+  healthGateThrows = expr: !(builtins.tryEval (builtins.deepSeq expr true)).success;
+  healthGateResults = [
+    (healthGateCheck "health-gate/plane-refuses-a-backend-without-systemd"
+      (healthGateThrows (healthGate.plane { inherit pkgs; backend = "nix-darwin"; }))
+      "expected healthGate.plane to throw on backend = \"nix-darwin\"")
+    (healthGateCheck "health-gate/plane-accepts-supported-backends"
+      (!(healthGateThrows (healthGate.plane { inherit pkgs; backend = "nixos"; }).name)
+        && !(healthGateThrows (healthGate.plane { inherit pkgs; backend = "system-manager"; }).name)
+        && !(healthGateThrows (healthGate.plane { inherit pkgs; backend = "home-manager"; }).name))
+      "expected healthGate.plane to accept nixos, system-manager and home-manager")
+    (healthGateCheck "health-gate/plane-refuses-nonpositive-pollSeconds"
+      (healthGateThrows (healthGate.plane { inherit pkgs; backend = "nixos"; pollSeconds = 0; }))
+      "expected healthGate.plane to throw on pollSeconds = 0")
+    (healthGateCheck "health-gate/plane-refuses-negative-bootWaitSeconds"
+      (healthGateThrows (healthGate.plane { inherit pkgs; backend = "nixos"; bootWaitSeconds = -1; }))
+      "expected healthGate.plane to throw on bootWaitSeconds = -1")
+    (healthGateCheck "health-gate/plane-accepts-zero-bootWaitSeconds"
+      (!(healthGateThrows (healthGate.plane { inherit pkgs; backend = "nixos"; bootWaitSeconds = 0; }).name))
+      "expected healthGate.plane to accept bootWaitSeconds = 0 (the immediate answer)")
+    (healthGateCheck "health-gate/dispatch-refuses-empty-gateCommand"
+      (healthGateThrows (healthGate.currentSystemDispatch { inherit pkgs; gateCommand = ""; }))
+      "expected healthGate.currentSystemDispatch to throw on gateCommand = \"\"")
+    (healthGateCheck "health-gate/dispatch-refuses-a-gateCommand-with-a-path"
+      (healthGateThrows (healthGate.currentSystemDispatch { inherit pkgs; gateCommand = "../evil"; }))
+      "expected healthGate.currentSystemDispatch to throw on gateCommand = \"../evil\"")
+    (healthGateCheck "health-gate/dispatch-refuses-dot-gateCommands"
+      (healthGateThrows (healthGate.currentSystemDispatch { inherit pkgs; gateCommand = "."; })
+        && healthGateThrows (healthGate.currentSystemDispatch { inherit pkgs; gateCommand = ".."; }))
+      "expected healthGate.currentSystemDispatch to throw on gateCommand = \".\" and \"..\"")
+    (healthGateCheck "health-gate/dispatch-refuses-empty-name-and-currentSystem"
+      (healthGateThrows (healthGate.currentSystemDispatch { inherit pkgs; gateCommand = "example-gate"; name = ""; })
+        && healthGateThrows (healthGate.currentSystemDispatch { inherit pkgs; gateCommand = "example-gate"; currentSystem = ""; }))
+      "expected healthGate.currentSystemDispatch to throw on an empty name or currentSystem")
+    (healthGateCheck "health-gate/dispatch-accepts-a-bare-gateCommand"
+      (!(healthGateThrows (healthGate.currentSystemDispatch { inherit pkgs; gateCommand = "example-gate"; }).name))
+      "expected healthGate.currentSystemDispatch to accept a bare gateCommand")
+  ];
 
   results =
     import ./assertions.nix { inherit pkgs lib nixpkgs system nixdeployModule; }
@@ -45,7 +88,8 @@ let
       inherit lib;
       narinfoDelta = import ../lib/delta.nix { inherit lib; };
       manifestSchema = import ../lib/manifest.nix { inherit lib; };
-    };
+    }
+    ++ healthGateResults;
 
   failed = builtins.filter (r: !r.ok) results;
   report = lib.concatMapStringsSep "\n" (r: "  - ${r.name}: ${r.detail}") failed;
@@ -151,4 +195,10 @@ in
         }
     else
       pkgs.runCommand "nixdeploy-system-manager-remote-realization-linux-only" { } "touch $out";
+
+  health-gate =
+    if pkgs.stdenv.hostPlatform.isLinux then
+      import ./health-gate.nix { inherit pkgs healthGate; }
+    else
+      pkgs.runCommand "nixdeploy-health-gate-linux-only" { } "touch $out";
 }
