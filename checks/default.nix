@@ -18,6 +18,12 @@
 #   emission.nix    what the module PRODUCES -- a scheduled unit, a rendered config file and
 #                   the Nix settings the memory ceilings land in, under each of the four
 #                   backends with their real adapters composed.
+#   deadman-reachability.nix
+#                   the opt-in `nixdeploy.deadman` and
+#                   `nixdeploy.reachabilityGate` modules: units, timer hold
+#                   condition and assertion refusals at eval time; the
+#                   wrappers' environment and bash-free PATH run at build
+#                   time in `deadman-reachability-wrappers` below.
 #   lib.nix         the two PURE library files (`lib/delta.nix`, `lib/manifest.nix`), which
 #                   are public flake outputs (`lib.narinfoDelta`, `lib.manifestSchema`) and
 #                   were evaluated by nothing at all before this existed.
@@ -28,7 +34,7 @@
 # behaviour is tested where it lives -- `cargo test` in the code repository corbet-infra/cdpl,
 # on every push there and before each release that package.nix fetches -- and
 # duplicating that here would only prove Nix can start a process.
-{ pkgs, lib, nixpkgs, home-manager, system, nixdeployModule, backendAdapters, metricsNixosModule, metricsSystemManagerModule, healthGate, nudgeLib, nudgeSenderModule, nudgeListenerNixosModule, nudgeListenerSystemManagerModule, pokeModule }:
+{ pkgs, lib, nixpkgs, home-manager, system, nixdeployModule, backendAdapters, metricsNixosModule, metricsSystemManagerModule, healthGate, nudgeLib, nudgeSenderModule, nudgeListenerNixosModule, nudgeListenerSystemManagerModule, pokeModule, deadmanModule, reachabilityGateModule }:
 
 let
   metrics = import ./metrics.nix {
@@ -41,6 +47,10 @@ let
 
   poke = import ./poke.nix {
     inherit pkgs lib nixpkgs system pokeModule;
+  };
+
+  deadmanReachability = import ./deadman-reachability.nix {
+    inherit pkgs lib nixpkgs system deadmanModule reachabilityGateModule;
   };
 
   # Pure eval validation of the health-gate libraries (flake output lib.healthGate):
@@ -91,6 +101,7 @@ let
     ++ metrics.results
     ++ nudge.results
     ++ poke.results
+    ++ deadmanReachability.results
     ++ import ./emission.nix {
       inherit pkgs lib nixpkgs home-manager system nixdeployModule backendAdapters;
     }
@@ -223,4 +234,6 @@ in
       poke.behaviorCheck
     else
       pkgs.runCommand "nixdeploy-poke-behavior-linux-only" { } "touch $out";
+
+  deadman-reachability-wrappers = deadmanReachability.wrappersCheck;
 }

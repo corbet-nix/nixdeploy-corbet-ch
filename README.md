@@ -45,6 +45,8 @@ gates and provider commands are inputs.
 | `nixosModules.nudgeSender` | The opt-in `nixdeploy.nudge.sender` module for NixOS (`systemd.paths` watcher + UDP sender). |
 | `nixosModules.nudgeListener` | The opt-in `nixdeploy.nudge.listener` module for NixOS (socket-activated UDP listener). |
 | `nixosModules.poke` | The opt-in `nixdeploy.poke` module for NixOS (local receiver poke and LXC target pokes via `systemd.paths`). |
+| `nixosModules.deadman` | The opt-in `nixdeploy.deadman` module for NixOS (dead-man rollback wrapper around an operator script, timer holds, boot-resume unit). |
+| `nixosModules.reachabilityGate` | The opt-in `nixdeploy.reachabilityGate` module for NixOS (post-activation reachability health gate wrapper around an operator script). |
 | `systemManagerModules.nixdeploy`, `.default`, `.backendAdapter` | The same option surface and the `system-manager` adapter. |
 | `systemManagerModules.metrics` | The opt-in `nixdeploy.metrics` module for system-manager. |
 | `systemManagerModules.nudgeListener` | The opt-in `nixdeploy.nudge.listener` module for system-manager (socket-activated UDP listener). |
@@ -262,6 +264,42 @@ the defaults; the adapter applies the effective values.
 | `nixdeploy.poke.lxcTargets.<name>.startSystemReceiver` | `bool` | `true` | Start the receiver in the container's system manager via `lxc-attach`. |
 | `nixdeploy.poke.lxcTargets.<name>.users` | `listOf attrs { name; uid; }` | `[ ]` | User planes whose user-manager receiver is started inside the container. |
 
+### `nixdeploy.deadman`
+
+Opt-in; wraps the operator-supplied deadman script (`script`, arm/disarm/release/status/fire/resume under `DEADMAN_*`) with its tools on PATH and sources it, so `$0` stays the wrapped binary for systemd-run re-invocation. No script code lives in this repository.
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `nixdeploy.deadman.enable` | `bool` | `false` | Install the deadman wrapper, timer holds and boot-resume unit. |
+| `nixdeploy.deadman.script` | `path` (required) | — | Path to the deadman script implementation. |
+| `nixdeploy.deadman.stateDir` | `str` | `"/var/lib/deadman"` | Persistent root-only state directory for countdown, hold, and lock files. |
+| `nixdeploy.deadman.recordRejected` | `bool` | `true` | A fire records the rejected system as the receiver's rejected-target pin. |
+| `nixdeploy.deadman.receiverStateDir` | `str` | `"/var/lib/nixdeploy"` | Receiver state directory holding `rejected-target-<plane>.json`. |
+| `nixdeploy.deadman.receiverPlane` | `str` | `"nixos"` | Receiver plane name the rejected-target pin belongs to. |
+| `nixdeploy.deadman.pauseTimers` | `listOf str` | `[ "nixdeploy-receiver.timer" ]` | Timer units paused while armed and held after a fire until operator release. |
+| `nixdeploy.deadman.package` | `package` (read-only) | built deadman wrapper | Built deadman wrapper application. |
+
+### `nixdeploy.reachabilityGate`
+
+Opt-in; wraps the operator-supplied reachability gate script (`script`, reading `GATE_*`) with its tools on PATH and execs it via an absolute shell path. Wired by the host into `nixdeploy.receiver.healthGate`; a non-zero exit rolls the receiver back.
+
+| Option | Type | Default | Purpose |
+|---|---|---|---|
+| `nixdeploy.reachabilityGate.enable` | `bool` | `false` | Install the reachability gate wrapper package. |
+| `nixdeploy.reachabilityGate.script` | `path` (required) | — | Path to the reachability gate script implementation. |
+| `nixdeploy.reachabilityGate.lan.interface` | `str` | `"br0"` | LAN interface that must carry the LAN address. |
+| `nixdeploy.reachabilityGate.lan.address` | `str` (required) | — | LAN address the interface must carry; sshd must answer here. |
+| `nixdeploy.reachabilityGate.lan.gateway` | `str` (required) | — | Router that must answer ICMP via the LAN interface. |
+| `nixdeploy.reachabilityGate.lan.peers` | `listOf attrs { name; host; port; }` | `[ ]` | LAN peers that must ALL accept a TCP connection (`port` defaults to `22`). |
+| `nixdeploy.reachabilityGate.lan.sshPort` | `port` | `22` | Port sshd must answer on the LAN address. |
+| `nixdeploy.reachabilityGate.overlay.interface` | `nullOr str` | `null` | Overlay interface, when the host has one. |
+| `nixdeploy.reachabilityGate.overlay.address` | `str` | `""` | Overlay address the interface must carry (required when an overlay interface is set). |
+| `nixdeploy.reachabilityGate.overlay.peers` | `listOf attrs { name; host; port; }` | `[ ]` | Overlay peers; ANY one answering is enough. |
+| `nixdeploy.reachabilityGate.attempts` | `int > 0` | `12` | Rounds before failing. |
+| `nixdeploy.reachabilityGate.intervalSeconds` | `int > 0` | `5` | Seconds between gate rounds. |
+| `nixdeploy.reachabilityGate.probeTimeoutSeconds` | `int > 0` | `3` | Timeout of a single probe. |
+| `nixdeploy.reachabilityGate.package` | `package` (read-only) | built gate wrapper | Built reachability gate wrapper application. |
+
 ### `nixdeploy.nixos`
 
 | Option | Type | Default | Purpose |
@@ -345,12 +383,13 @@ signature) and the schema-v4 signed envelope. `receive` exit codes are
 | `health-gate` | The plane health gate against a scripted manager (boot-window polling, its bound, finished-manager refusal, per-backend targets) and the current-system dispatch across a generation swap, an unhealthy gate and a missing gate. Linux only; a no-op elsewhere. |
 | `nudge-sender` | Runs the UDP nudge sender under `env -i` against a loopback socket (payload `published`) and an unrouted RFC 5737 address (advisory exit `0`), and validates syntax and content of the NixOS and system-manager listener `ExecStart` scripts. Linux only; a no-op elsewhere. |
 | `poke-behavior` | Runs the built `nixdeploy-poke` binary against a scripted mock `systemctl` (inhibit file, inactive timer, single start, in-flight re-trigger, failed receiver run) and validates the LXC poke wrappers' syntax and `lxc-attach` lines. Linux only; a no-op elsewhere. |
+| `deadman-reachability-wrappers` | Runs both built wrappers (deadman sourced, gate exec'd via an absolute shell path) against stub scripts under a bash-free `PATH` and checks the exact `DEADMAN_*` / `GATE_*` environment. Linux only; a no-op elsewhere. |
 
 `eval-tests` is assembled from `checks/assertions.nix`, `checks/metrics.nix`,
-`checks/nudge.nix`, `checks/poke.nix`, `checks/emission.nix` and `checks/lib.nix`. The first
+`checks/nudge.nix`, `checks/poke.nix`, `checks/deadman-reachability.nix`, `checks/emission.nix` and `checks/lib.nix`. The first
 evaluates a real NixOS configuration to enforce assertions and to read derived
-options. The second, third and fourth test the opt-in metrics, nudge and poke modules across
-NixOS and a minimal system-manager shim. The fifth composes the real adapters
+options. The second, third, fourth and fifth test the opt-in metrics, nudge, poke, deadman and reachability-gate modules across
+NixOS and a minimal system-manager shim. The sixth composes the real adapters
 and asserts the produced units, rendered config, Nix settings and closure links
 under all four backends (the NixOS and Home Manager cases also use their real
 evaluators). The sixth exercises `lib/delta.nix` and `lib/manifest.nix` as pure

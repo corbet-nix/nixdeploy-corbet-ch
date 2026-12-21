@@ -56,6 +56,12 @@
         # Opt-in, not folded into `default`: pokes the local receiver and
         # optional LXC-container receivers when the signed channel changes.
         poke = ./modules/poke.nix;
+        # Opt-in, not folded into `default`: the dead-man rollback tool
+        # and the post-activation reachability gate wrap operator-supplied
+        # scripts; importing them suite-wide would impose both on hosts
+        # that never asked for them.
+        deadman = ./modules/deadman.nix;
+        reachabilityGate = ./modules/reachability-gate.nix;
       };
       systemManagerModules = {
         nixdeploy = ./modules/default.nix;
@@ -144,6 +150,8 @@
           nudgeListenerNixosModule = self.nixosModules.nudgeListener;
           nudgeListenerSystemManagerModule = self.systemManagerModules.nudgeListener;
           pokeModule = self.nixosModules.poke;
+          deadmanModule = self.nixosModules.deadman;
+          reachabilityGateModule = self.nixosModules.reachabilityGate;
           inherit (self) backendAdapters;
         });
 
