@@ -16,12 +16,17 @@
 let
   cfg = config.nixdeploy.metrics;
 
+  # The shell is named by its absolute store path (`pkgs.runtimeShell`),
+  # never by the bare name `bash`: a systemd service's PATH carries no bash,
+  # and `pkgs.writeShellApplication` does not put bash on PATH either, so a
+  # bare `exec bash` would die with "exec: bash: not found" (127) on every
+  # run. Same reasoning as the NixOS module.
   writer = pkgs.writeShellApplication {
     name = "nixdeploy-metrics";
     runtimeInputs = [ pkgs.coreutils pkgs.curl pkgs.jq ];
     text = ''
       export MANIFEST_URL=${lib.escapeShellArg cfg.manifestUrl}
-      exec bash ${cfg.writerScript} "$@"
+      exec ${pkgs.runtimeShell} ${cfg.writerScript} "$@"
     '';
   };
 
@@ -56,7 +61,8 @@ in
         Path to the writer script implementing
         `nixdeploy-metrics.sh HOST ROOT PLANE STATEFILE OUTPUT` under
         MANIFEST_URL. Required when metrics are enabled; wrapped with
-        coreutils, curl and jq on PATH and MANIFEST_URL exported.
+        coreutils, curl and jq on PATH, an absolute shell path, and
+        MANIFEST_URL exported.
       '';
     };
 

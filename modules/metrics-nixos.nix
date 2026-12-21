@@ -22,14 +22,37 @@
 let
   cfg = config.nixdeploy.metrics;
 
+  # The receiver manifest URL, when the receiver module is composed at all.
+  # `config.nixdeploy.receiver.manifest.url or ""` does not yield "" here:
+  # the `or` fallback only covers a missing leaf attribute, and when the
+  # receiver module IS composed the option is declared but (with no value
+  # set) forcing it throws "accessed but has no value defined"; when it is
+  # not composed at all the attribute path does not exist and the access
+  # itself throws. Both shapes must yield "" so that the metrics assertion
+  # below -- not an eval error -- is what refuses an enabled module with no
+  # manifest URL. `lib.hasAttrByPath` covers the undeclared case (it does
+  # not force the value), and `builtins.tryEval` covers the
+  # declared-but-unset case.
+  receiverManifestUrl =
+    if lib.hasAttrByPath [ "nixdeploy" "receiver" "manifest" "url" ] config then
+      let t = builtins.tryEval config.nixdeploy.receiver.manifest.url;
+      in if t.success then t.value else ""
+    else
+      "";
+
   # The writer shell application: the operator's script with MANIFEST_URL
-  # exported and the three tools its contract requires on PATH.
+  # exported and the three tools its contract requires on PATH. The shell is
+  # named by its absolute store path (`pkgs.runtimeShell`), never by the bare
+  # name `bash`: a NixOS systemd service's PATH carries no bash (only the
+  # usual coreutils/findutils/grep/sed/systemd set), and
+  # `pkgs.writeShellApplication` does not put bash on PATH either, so a bare
+  # `exec bash` would die with "exec: bash: not found" (127) on every run.
   writer = pkgs.writeShellApplication {
     name = "nixdeploy-metrics";
     runtimeInputs = [ pkgs.coreutils pkgs.curl pkgs.jq ];
     text = ''
       export MANIFEST_URL=${lib.escapeShellArg cfg.manifestUrl}
-      exec bash ${cfg.writerScript} "$@"
+      exec ${pkgs.runtimeShell} ${cfg.writerScript} "$@"
     '';
   };
 
@@ -60,8 +83,13 @@ in
 
     manifestUrl = lib.mkOption {
       type = lib.types.str;
-      default = config.nixdeploy.receiver.manifest.url or "";
-      defaultText = lib.literalExpression "config.nixdeploy.receiver.manifest.url or \"\"";
+      default = receiverManifestUrl;
+      defaultText = lib.literalExpression ''
+        if lib.hasAttrByPath ["nixdeploy" "receiver" "manifest" "url"] config then
+          let t = builtins.tryEval config.nixdeploy.receiver.manifest.url;
+          in if t.success then t.value else ""
+        else ""
+      '';
       example = "https://rollout.example.test/stable.json";
       description = ''
         URL of the signed manifest the writer fetches (exported to it as
@@ -80,7 +108,8 @@ in
         Path to the writer script implementing
         `nixdeploy-metrics.sh HOST ROOT PLANE STATEFILE OUTPUT` under
         MANIFEST_URL. Required when metrics are enabled; wrapped with
-        coreutils, curl and jq on PATH and MANIFEST_URL exported.
+        coreutils, curl and jq on PATH, an absolute shell path, and
+        MANIFEST_URL exported.
       '';
     };
 

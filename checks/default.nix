@@ -1,14 +1,18 @@
 # checks/default.nix
 #
-# Three families of eval-time test, all reduced to one list of `{ name, ok, detail }` and one
+# Four families of eval-time test, all reduced to one list of `{ name, ok, detail }` and one
 # derivation, so `nix flake check` either passes or names every failure at once:
 #
 #   assertions.nix  what the option surface REFUSES, and what it DERIVES -- real NixOS
 #                   eval-config, forcing `system.build.toplevel` so `config.assertions` is
 #                   actually enforced, plus direct reads of derived options.
+#   metrics.nix     what the opt-in `nixdeploy.metrics` modules (NixOS and
+#                   system-manager) EMIT and REFUSE: units, tmpfile rules, the
+#                   node-exporter flag, and that the writer wrapper needs no
+#                   bare `bash` on PATH.
 #   emission.nix    what the module PRODUCES -- a scheduled unit, a rendered config file and
-#                   the Nix settings the memory ceilings land in, under each of the three
-#                   four backends with their real adapters composed.
+#                   the Nix settings the memory ceilings land in, under each of the four
+#                   backends with their real adapters composed.
 #   lib.nix         the two PURE library files (`lib/delta.nix`, `lib/manifest.nix`), which
 #                   are public flake outputs (`lib.narinfoDelta`, `lib.manifestSchema`) and
 #                   were evaluated by nothing at all before this existed.
