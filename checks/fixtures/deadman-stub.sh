@@ -1,0 +1,6 @@
+printf 'ARGV0=%s\n' "$0"
+printf 'ARGS=%s\n' "$*"
+printf 'DEADMAN_STATE=%s\n' "${DEADMAN_STATE:-}"
+printf 'DEADMAN_REJECTED_FILE=%s\n' "${DEADMAN_REJECTED_FILE:-}"
+printf 'DEADMAN_PLANE=%s\n' "${DEADMAN_PLANE:-}"
+printf 'DEADMAN_PAUSE=%s\n' "${DEADMAN_PAUSE:-}"

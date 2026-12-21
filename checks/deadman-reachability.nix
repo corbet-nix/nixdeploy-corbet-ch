@@ -36,9 +36,6 @@ let
     !(builtins.tryEval (builtins.seq cfg.system.build.toplevel true)).success
     && builtins.any (a: !a.assertion) cfg.assertions;
 
-  buildOk = modules: extra:
-    (builtins.tryEval (builtins.seq (evalNixos modules extra).system.build.toplevel true)).success;
-
   hasPackage = cfg: pkg:
     builtins.any
       (p: builtins.unsafeDiscardStringContext (toString p) == builtins.unsafeDiscardStringContext (toString pkg))
@@ -111,9 +108,37 @@ let
     };
   };
 
+  # Real Nix path literals (tracked fixture files), NOT writeText derivations:
+  # a path literal only lands in /nix/store if the wrapper string carries its
+  # context (interpolation, not `toString`, which strips it) -- the regression
+  # the writeText stubs above could not see.
+  pathLiteralDeadmanCfg = evalNixos [ deadmanModule ] {
+    nixdeploy.deadman = {
+      enable = true;
+      script = ./fixtures/deadman-stub.sh;
+    };
+  };
+
+  pathLiteralGateCfg = evalNixos [ reachabilityGateModule ] {
+    nixdeploy.reachabilityGate = gateConfig // {
+      enable = true;
+      script = ./fixtures/reachability-gate-stub.sh;
+    };
+  };
+
+  # Does the wrapper carry the copied script in its string context? Reading
+  # the wrapper derivation's `text` attribute (not the built file) is eval-only
+  # and zero-IFD: `toString` on a path literal strips that context, so a
+  # regression to it leaves the script out of the closure while the text still
+  # names a host path.
+  scriptInContext = pkg: name:
+    builtins.any (path: lib.hasInfix name path) (builtins.attrNames (builtins.getContext pkg.text));
+
   deadmanWrapper = "${enabledDeadmanCfg.nixdeploy.deadman.package}/bin/deadman";
   deadmanNoRecordWrapper = "${noRecordCfg.nixdeploy.deadman.package}/bin/deadman";
   gateWrapper = "${enabledGateCfg.nixdeploy.reachabilityGate.package}/bin/nixdeploy-net-reachability-gate";
+  pathLiteralDeadmanWrapper = "${pathLiteralDeadmanCfg.nixdeploy.deadman.package}/bin/deadman";
+  pathLiteralGateWrapper = "${pathLiteralGateCfg.nixdeploy.reachabilityGate.package}/bin/nixdeploy-net-reachability-gate";
 
   execStartOf = cfg: name:
     let
@@ -196,6 +221,22 @@ in
       ((builtins.tryEval (builtins.seq enabledGateCfg.system.build.toplevel true)).success
         && hasPackage enabledGateCfg enabledGateCfg.nixdeploy.reachabilityGate.package)
       "expected the enabled reachability gate module with a valid RFC 5737 config to evaluate cleanly and install its package")
+
+    # A path-literal script must be copied to /nix/store and carried in the
+    # wrapper's context; `toString cfg.script` would drop both, leaving a
+    # builder-host path that fails ENOENT on the deployed host. The writeText
+    # stubs above cannot see this (their context survives `toString`).
+    (check "deadman/path-literal-script-in-wrapper-context"
+      (scriptInContext pathLiteralDeadmanCfg.nixdeploy.deadman.package "deadman-stub.sh"
+        && lib.hasInfix "/nix/store/" pathLiteralDeadmanCfg.nixdeploy.deadman.package.text
+        && !(lib.hasInfix "checks/fixtures/deadman-stub.sh" pathLiteralDeadmanCfg.nixdeploy.deadman.package.text))
+      "expected a path-literal deadman script to appear as a /nix/store path in the wrapper text and its context")
+
+    (check "reachability-gate/path-literal-script-in-wrapper-context"
+      (scriptInContext pathLiteralGateCfg.nixdeploy.reachabilityGate.package "reachability-gate-stub.sh"
+        && lib.hasInfix "/nix/store/" pathLiteralGateCfg.nixdeploy.reachabilityGate.package.text
+        && !(lib.hasInfix "checks/fixtures/reachability-gate-stub.sh" pathLiteralGateCfg.nixdeploy.reachabilityGate.package.text))
+      "expected a path-literal reachability gate script to appear as a /nix/store path in the wrapper text and its context")
   ];
 
   wrappersCheck =
@@ -242,6 +283,29 @@ in
           need_line "$result" "GATE_ATTEMPTS=3" "gate attempts"
           need_line "$result" "GATE_INTERVAL=1" "gate interval"
           need_line "$result" "GATE_PROBE_TIMEOUT=2" "gate probe timeout"
+
+          # Path-literal scripts: built from real files (not writeText), so the
+          # wrapper must reference their /nix/store copies and run them from a
+          # bash-free PATH. A `toString` regression bakes the builder's host
+          # path here and dies ENOENT, exactly as on a deployed host.
+          grep -Eq 'source /nix/store/[^ ]*-deadman-stub\.sh' ${pathLiteralDeadmanWrapper} \
+            || fail "path-literal deadman wrapper does not source a /nix/store script copy"
+          ! grep -Fq "checks/fixtures/deadman-stub.sh" ${pathLiteralDeadmanWrapper} \
+            || fail "path-literal deadman wrapper bakes the builder host path"
+          result=$(env -i PATH=${pkgs.coreutils}/bin ${pathLiteralDeadmanWrapper} status) \
+            || fail "path-literal deadman status exited non-zero: $result"
+          printf '%s\n' "$result" | grep -Eq '^ARGV0=.*/bin/deadman$' \
+            || fail "path-literal deadman \$0 does not end with /bin/deadman: $result"
+          need_line "$result" "DEADMAN_STATE=/var/lib/deadman" "path-literal deadman state"
+
+          grep -Eq 'exec ${pkgs.runtimeShell} /nix/store/[^ ]*-reachability-gate-stub\.sh' ${pathLiteralGateWrapper} \
+            || fail "path-literal gate wrapper does not exec a /nix/store script copy via the absolute shell"
+          ! grep -Fq "checks/fixtures/reachability-gate-stub.sh" ${pathLiteralGateWrapper} \
+            || fail "path-literal gate wrapper bakes the builder host path"
+          result=$(env -i PATH=${pkgs.coreutils}/bin ${pathLiteralGateWrapper}) \
+            || fail "path-literal reachability gate exited non-zero: $result"
+          need_line "$result" "GATE_LAN_ADDR=192.0.2.10" "path-literal gate LAN address"
+          need_line "$result" "GATE_ATTEMPTS=3" "path-literal gate attempts"
 
           echo "both wrappers export the expected environment and run without bash on PATH"
           touch $out

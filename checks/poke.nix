@@ -34,9 +34,6 @@ let
     !(builtins.tryEval (builtins.seq cfg.system.build.toplevel true)).success
     && builtins.any (a: !a.assertion) cfg.assertions;
 
-  buildOk = modules: extra:
-    (builtins.tryEval (builtins.seq (evalNixos modules extra).system.build.toplevel true)).success;
-
   channelPath = "/var/lib/nixdeploy-publisher/origin/channels/stable.json";
 
   disabledCfg = evalNixos [ pokeModule ] { };

@@ -26,7 +26,7 @@ let
       export DEADMAN_PLANE=${lib.escapeShellArg cfg.receiverPlane}
       export DEADMAN_PAUSE=${lib.escapeShellArg (lib.concatStringsSep " " cfg.pauseTimers)}
       # shellcheck source=/dev/null
-      source ${lib.escapeShellArg (toString cfg.script)} "$@"
+      source ${lib.escapeShellArg "${cfg.script}"} "$@"
     '';
   };
 in

@@ -392,8 +392,14 @@ options. The second, third, fourth and fifth test the opt-in metrics, nudge, pok
 NixOS and a minimal system-manager shim. The sixth composes the real adapters
 and asserts the produced units, rendered config, Nix settings and closure links
 under all four backends (the NixOS and Home Manager cases also use their real
-evaluators). The sixth exercises `lib/delta.nix` and `lib/manifest.nix` as pure
+evaluators). The seventh exercises `lib/delta.nix` and `lib/manifest.nix` as pure
 values.
+
+The poke, deadman and reachability-gate eval checks evaluate real NixOS
+configurations, so inside `eval-tests` they are Linux-only like the rest of
+the NixOS eval family: on non-Linux systems `eval-tests` is a no-op
+placeholder. Their build-time halves (`poke-behavior`,
+`deadman-reachability-wrappers`) are likewise Linux-only no-ops elsewhere.
 
 The receiver and publisher binary is code of its own repository,
 [corbet-infra/cdpl](https://git.corbet.ch/corbet-infra/cdpl): its `cargo test`

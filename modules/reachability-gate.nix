@@ -47,7 +47,7 @@ let
       export GATE_ATTEMPTS=${toString cfg.attempts}
       export GATE_INTERVAL=${toString cfg.intervalSeconds}
       export GATE_PROBE_TIMEOUT=${toString cfg.probeTimeoutSeconds}
-      exec ${pkgs.runtimeShell} ${lib.escapeShellArg (toString cfg.script)} "$@"
+      exec ${pkgs.runtimeShell} ${lib.escapeShellArg "${cfg.script}"} "$@"
     '';
   };
 in
