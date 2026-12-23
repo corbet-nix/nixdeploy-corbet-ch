@@ -89,6 +89,15 @@ let
         '';
       };
 
+      inhibited = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          Takes a target; exits non-zero when the running system cannot be switched to it live. The receiver then
+          holds it, without a pin. `null`: the backend cannot tell.
+        '';
+      };
+
       preflight = mkOption {
         type = types.nullOr types.str;
         default = null;
@@ -276,6 +285,9 @@ let
     maxInplaceDeltaBytes = cfg.receiver.maxInplaceDeltaBytes;
     activation = {
       inherit (cfg.receiver.activation) activate currentPath rollback preflight;
+    }
+    // optionalAttrs (cfg.receiver.activation.inhibited != null) {
+      inherit (cfg.receiver.activation) inhibited;
     };
     holdUnits = cfg.receiver.holdUnits;
     holdOnStop = cfg.receiver.holdOnStop;
@@ -285,6 +297,12 @@ let
   }
   // optionalAttrs (cfg.receiver.holdWhile != null) {
     inherit (cfg.receiver) holdWhile;
+  }
+  // optionalAttrs (cfg.receiver.fetchMemoryHigh != null) {
+    realizeWrapper = "${config.systemd.package or pkgs.systemd}/bin/systemd-run --scope --quiet --collect -p MemoryHigh=${toString cfg.receiver.fetchMemoryHigh} --";
+  }
+  // optionalAttrs (cfg.receiver.restart != null) {
+    restart = lib.filterAttrs (_: value: value != null) { inherit (cfg.receiver.restart) command armed gate confirmed; };
   }
   // optionalAttrs (cfg.receiver.notify.url != null) {
     notify = {
@@ -532,6 +550,61 @@ in
           tokenized without a shell like every other command in this file, and sees the
           receiver's environment.
         '';
+      };
+
+      fetchMemoryHigh = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        example = 300 * 1024 * 1024;
+        description = ''
+          `MemoryHigh=`, in bytes, for the fetch of a target's closure, which then runs in a scope of its own
+          (`systemd-run --scope`). The kernel throttles and reclaims above it and kills nothing. Linux with systemd
+          only.
+        '';
+      };
+
+      restart = mkOption {
+        default = null;
+        description = ''
+          Restart the machine when its running system needs another kernel. `null` (the default) leaves that to
+          whoever restarts it. NixOS only. See the states in cdpl's README.
+        '';
+        type = types.nullOr (types.submodule {
+          options = {
+            at = mkOption {
+              type = types.str;
+              example = "00:55";
+              description = "When a restart may happen, as `OnCalendar=`. A missed time is not made up.";
+            };
+            armed = mkOption {
+              type = types.str;
+              example = "/run/current-system/sw/bin/systemctl is-active --quiet nixboot-restart-deadline.service";
+              description = ''
+                Exits zero when the running system can end a restart that hangs. No default: a machine with nobody
+                at its keyboard is not restarted without it.
+              '';
+            };
+            gate = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = "The machine's own question before a restart; non-zero means not this time.";
+            };
+            confirmed = mkOption {
+              type = types.nullOr types.str;
+              default = null;
+              description = ''
+                Exits zero once the running boot is confirmed (boot counting). Until then a restart is not recorded
+                as verified, because the machine may still fall back.
+              '';
+            };
+            command = mkOption {
+              type = types.str;
+              default = "${config.systemd.package or pkgs.systemd}/bin/systemctl reboot";
+              defaultText = literalExpression ''"''${config.systemd.package or pkgs.systemd}/bin/systemctl reboot"'';
+              description = "Restarts the machine.";
+            };
+          };
+        });
       };
 
       httpConnections = mkOption {
@@ -1023,6 +1096,10 @@ in
           drop the ceiling deliberately; `receiver.reimage` remains the separate live
           on-target route.
         '';
+      }
+      {
+        assertion = cfg.receiver.restart == null || cfg.backend == "nixos";
+        message = "nixdeploy: receiver.restart is valid only for the nixos plane.";
       }
       {
         assertion = cfg.receiver.reimage == null || cfg.backend == "nixos";

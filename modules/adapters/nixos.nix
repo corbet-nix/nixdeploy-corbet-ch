@@ -239,6 +239,17 @@ let
     exec ${applyAndVerifyScript} "$target"
   '';
 
+  # NixOS's switch inhibitors, judged before the switch as nixpkgs' own pre-switch check judges them (a key in both
+  # files with another value): a switch refused by that check would pin a target that is not at fault.
+  inhibitedScript = pkgs.writeShellScript "nixdeploy-nixos-inhibited" ''
+    set -eu
+    target="''${1:?nixdeploy-nixos-inhibited: no store path given}"
+    current=/run/current-system/switch-inhibitors
+    [ -f "$current" ] && [ -f "$target/switch-inhibitors" ] || exit 0
+    exec ${pkgs.jq}/bin/jq --exit-status --slurpfile new "$target/switch-inhibitors" \
+      'to_entries | map(select(.key | in($new[0])) | select(.value != $new[0][.key])) | length == 0' "$current" >/dev/null
+  '';
+
   # Deliberately the SAME `$target/bin/switch-to-configuration` the activate path uses, not
   # `nixos-rebuild dry-activate`: that would re-evaluate the target's own configuration on
   # this machine, which is exactly the expensive and possibly-impossible step this receiver
@@ -283,6 +294,7 @@ in
         currentPath = "${currentPathScript}";
         rollback = "${rollbackScript}";
         preflight = "${preflightScript}";
+        inhibited = "${inhibitedScript}";
 
         schedule = scheduling.mkSchedule;
         nixSettings = nixConf.mkNixSettings;
@@ -310,6 +322,38 @@ in
         '';
       }
     ]))
+
+    (lib.mkIf (cfg.receiver.enable && cfg.receiver.restart != null) {
+      # The declared hour restarts; a run some time after each start judges whether the new system is confirmed (a
+      # watcher alone would look only at the start and at the next publication).
+      systemd.services.nixdeploy-restart = {
+        description = "nixdeploy: restart for a new kernel";
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = lib.escapeShellArgs [ "${cfg.receiver.package}/bin/nixdeploy" "restart" "-config" cfg.receiver.configPath ];
+          StateDirectory = "nixdeploy";
+        };
+      };
+      systemd.timers.nixdeploy-restart = {
+        wantedBy = [ "timers.target" ];
+        timerConfig.OnCalendar = cfg.receiver.restart.at;
+      };
+      systemd.services.nixdeploy-restart-settle = {
+        description = "nixdeploy: judge the start after a restart";
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = lib.escapeShellArgs cfg.receiver.job.argv;
+          StateDirectory = "nixdeploy";
+          CacheDirectory = "nixdeploy";
+          Environment = [ "HOME=/var/lib/nixdeploy" "XDG_CACHE_HOME=/var/cache/nixdeploy" ];
+          SuccessExitStatus = [ 1 2 3 5 ];
+        };
+      };
+      systemd.timers.nixdeploy-restart-settle = {
+        wantedBy = [ "timers.target" ];
+        timerConfig.OnBootSec = "25min";
+      };
+    })
 
     (lib.mkIf cfg.publisher.enable
       (forward "publisherSchedule" (cfg.publisher.schedule cfg.publisher.job)))

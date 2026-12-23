@@ -174,6 +174,11 @@ let
   homeWatchOut = evalWith "home-manager" (lib.recursiveUpdate homeReceiverFixture {
     nixdeploy.receiver.notify.url = notifyUrl;
   });
+  restartOut = evalWith "nixos" (lib.recursiveUpdate receiverFixture {
+    nixdeploy.receiver.fetchMemoryHigh = 314572800;
+    nixdeploy.receiver.restart = { at = "00:55"; armed = guardCommand; };
+  });
+  restartConfig = configJsonOf restartOut;
   smOut = evalWith "system-manager" receiverFixture;
   darwinOut = evalWith "nix-darwin" receiverFixture;
   homeOut = evalWith "home-manager" homeReceiverFixture;
@@ -495,6 +500,18 @@ in
     (!(nixosConfig ? notify) && !(nixosConfig ? holdWhile))
     "expected a receiver with neither option set to render neither key, so an older binary sees the config it always saw")
 
+  (check "emission/restart-renders-the-config-and-its-timers"
+    (builtins.attrNames restartConfig.restart == [ "armed" "command" ]
+      && contains "MemoryHigh=314572800" restartConfig.realizeWrapper
+      && restartOut.systemd.timers.nixdeploy-restart.timerConfig.OnCalendar == "00:55"
+      && contains "restart" restartOut.systemd.services.nixdeploy-restart.serviceConfig.ExecStart
+      && restartOut.systemd.timers ? nixdeploy-restart-settle)
+    "expected restart and fetchMemoryHigh in the rendered config, and the restart and settle timers")
+
+  (check "emission/no-restart-unit-and-no-wrapper-unless-asked"
+    (!(nixosConfig ? restart) && !(nixosConfig ? realizeWrapper) && !(nixosOut.systemd.services ? nixdeploy-restart))
+    "expected nothing of the restart or the fetch limit without the options")
+
   # A backend that cannot supervise the subscription must refuse it, not silently keep the
   # timer while the operator believes events are driving the machine.
   (check "emission/home-manager/refuses-the-event-channel"
@@ -567,7 +584,7 @@ in
   # proved further down, next to the config-file checks above it.
   (check "emission/config-file/carries-exactly-the-keys-this-module-renders"
     (builtins.attrNames nixosConfig == [ "activation" "healthGate" "holdOnStop" "holdUnits" "manifest" "maxInplaceDeltaBytes" "nixBinary" "plane" "retryFailedActivation" "stateDirectory" ]
-      && builtins.attrNames nixosConfig.activation == [ "activate" "currentPath" "preflight" "rollback" ]
+      && builtins.attrNames nixosConfig.activation == [ "activate" "currentPath" "inhibited" "preflight" "rollback" ]
       && builtins.attrNames nixosConfig.manifest == [ "publicKey" "url" ]
       && nixosConfig.plane == { name = "nixos"; backend = "nixos"; })
     "expected the rendered config to include the exact selected plane and only the four command-valued activation verbs")
