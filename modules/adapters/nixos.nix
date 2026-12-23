@@ -240,14 +240,33 @@ let
   '';
 
   # NixOS's switch inhibitors, judged before the switch as nixpkgs' own pre-switch check judges them (a key in both
-  # files with another value): a switch refused by that check would pin a target that is not at fault.
+  # files with another value; a missing file is an empty list). 0: switch live. 10: only a restart reaches the target.
+  # 2: a file is there and cannot be read or compared.
   inhibitedScript = pkgs.writeShellScript "nixdeploy-nixos-inhibited" ''
-    set -eu
+    set -u
     target="''${1:?nixdeploy-nixos-inhibited: no store path given}"
     current=/run/current-system/switch-inhibitors
-    [ -f "$current" ] && [ -f "$target/switch-inhibitors" ] || exit 0
-    exec ${pkgs.jq}/bin/jq --exit-status --slurpfile new "$target/switch-inhibitors" \
+    [ -e "$current" ] && [ -e "$target/switch-inhibitors" ] || exit 0
+    ${pkgs.jq}/bin/jq --exit-status --slurpfile new "$target/switch-inhibitors" \
       'to_entries | map(select(.key | in($new[0])) | select(.value != $new[0][.key])) | length == 0' "$current" >/dev/null
+    case $? in
+      0) exit 0 ;;
+      1) exit 10 ;;
+      *) exit 2 ;;
+    esac
+  '';
+
+  # The next boot becomes `$1`; the running system is not touched. `switch-to-configuration boot` writes the loader
+  # entries (and whatever a way back hooks into that), and skips the inhibitor check.
+  installForBootScript = pkgs.writeShellScript "nixdeploy-nixos-install-for-boot" ''
+    set -u
+    target="''${1:?nixdeploy-nixos-install-for-boot: no store path given}"
+    ${nixEnv} -p ${systemProfile} --set "$target" || exit 1
+    "$target/bin/switch-to-configuration" boot && exit 0
+    echo "nixdeploy: nixos: installing $target for the next boot failed; restoring the running system's entry" >&2
+    running="$(${readlink} -f /run/current-system)"
+    ${nixEnv} -p ${systemProfile} --set "$running" && "$running/bin/switch-to-configuration" boot
+    exit 1
   '';
 
   # Deliberately the SAME `$target/bin/switch-to-configuration` the activate path uses, not
@@ -295,6 +314,7 @@ in
         rollback = "${rollbackScript}";
         preflight = "${preflightScript}";
         inhibited = "${inhibitedScript}";
+        installForBoot = "${installForBootScript}";
 
         schedule = scheduling.mkSchedule;
         nixSettings = nixConf.mkNixSettings;

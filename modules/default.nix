@@ -93,8 +93,17 @@ let
         type = types.nullOr types.str;
         default = null;
         description = ''
-          Takes a target; exits non-zero when the running system cannot be switched to it live. The receiver then
-          holds it, without a pin. `null`: the backend cannot tell.
+          Takes a target; exits 0 when the running system can be switched to it live, 10 when only a restart reaches
+          it, anything else when that cannot be told (an error; nothing changes). `null`: the backend cannot tell.
+        '';
+      };
+
+      installForBoot = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          Takes a target and makes it what the next boot starts, without touching the running system. Used for a
+          target `inhibited` answers 10 for; `null` holds such a target instead.
         '';
       };
 
@@ -288,6 +297,9 @@ let
     }
     // optionalAttrs (cfg.receiver.activation.inhibited != null) {
       inherit (cfg.receiver.activation) inhibited;
+    }
+    // optionalAttrs (cfg.receiver.activation.installForBoot != null) {
+      inherit (cfg.receiver.activation) installForBoot;
     };
     holdUnits = cfg.receiver.holdUnits;
     holdOnStop = cfg.receiver.holdOnStop;

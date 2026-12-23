@@ -584,7 +584,7 @@ in
   # proved further down, next to the config-file checks above it.
   (check "emission/config-file/carries-exactly-the-keys-this-module-renders"
     (builtins.attrNames nixosConfig == [ "activation" "healthGate" "holdOnStop" "holdUnits" "manifest" "maxInplaceDeltaBytes" "nixBinary" "plane" "retryFailedActivation" "stateDirectory" ]
-      && builtins.attrNames nixosConfig.activation == [ "activate" "currentPath" "inhibited" "preflight" "rollback" ]
+      && builtins.attrNames nixosConfig.activation == [ "activate" "currentPath" "inhibited" "installForBoot" "preflight" "rollback" ]
       && builtins.attrNames nixosConfig.manifest == [ "publicKey" "url" ]
       && nixosConfig.plane == { name = "nixos"; backend = "nixos"; })
     "expected the rendered config to include the exact selected plane and only the four command-valued activation verbs")
