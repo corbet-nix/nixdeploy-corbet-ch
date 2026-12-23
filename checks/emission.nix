@@ -505,7 +505,9 @@ in
       && contains "MemoryHigh=314572800" restartConfig.realizeWrapper
       && restartOut.systemd.timers.nixdeploy-restart.timerConfig.OnCalendar == "00:55"
       && contains "restart" restartOut.systemd.services.nixdeploy-restart.serviceConfig.ExecStart
-      && restartOut.systemd.timers ? nixdeploy-restart-settle)
+      && restartOut.systemd.services.nixdeploy-restart.restartIfChanged == false
+      && restartOut.systemd.timers.nixdeploy-restart-settle.timerConfig.Unit == "${unitName}.service"
+      && !(restartOut.systemd.services ? nixdeploy-restart-settle))
     "expected restart and fetchMemoryHigh in the rendered config, and the restart and settle timers")
 
   (check "emission/no-restart-unit-and-no-wrapper-unless-asked"

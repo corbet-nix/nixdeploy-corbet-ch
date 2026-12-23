@@ -247,6 +247,10 @@ let
     target="''${1:?nixdeploy-nixos-inhibited: no store path given}"
     current=/run/current-system/switch-inhibitors
     [ -e "$current" ] && [ -e "$target/switch-inhibitors" ] || exit 0
+    # An empty or half file is not an empty list.
+    for list in "$current" "$target/switch-inhibitors"; do
+      ${pkgs.jq}/bin/jq --slurp --exit-status 'length == 1 and (.[0] | type == "object")' "$list" >/dev/null || exit 2
+    done
     ${pkgs.jq}/bin/jq --exit-status --slurpfile new "$target/switch-inhibitors" \
       'to_entries | map(select(.key | in($new[0])) | select(.value != $new[0][.key])) | length == 0' "$current" >/dev/null
     case $? in
@@ -344,10 +348,11 @@ in
     ]))
 
     (lib.mkIf (cfg.receiver.enable && cfg.receiver.restart != null) {
-      # The declared hour restarts; a run some time after each start judges whether the new system is confirmed (a
-      # watcher alone would look only at the start and at the next publication).
+      # The declared hour restarts. A switch must neither stop this unit nor start it again: it changes with every
+      # package update, and one that waits for the receiver's run lock would be waited for by that very switch.
       systemd.services.nixdeploy-restart = {
         description = "nixdeploy: restart for a new kernel";
+        restartIfChanged = false;
         serviceConfig = {
           Type = "oneshot";
           ExecStart = lib.escapeShellArgs [ "${cfg.receiver.package}/bin/nixdeploy" "restart" "-config" cfg.receiver.configPath ];
@@ -358,20 +363,14 @@ in
         wantedBy = [ "timers.target" ];
         timerConfig.OnCalendar = cfg.receiver.restart.at;
       };
-      systemd.services.nixdeploy-restart-settle = {
-        description = "nixdeploy: judge the start after a restart";
-        serviceConfig = {
-          Type = "oneshot";
-          ExecStart = lib.escapeShellArgs cfg.receiver.job.argv;
-          StateDirectory = "nixdeploy";
-          CacheDirectory = "nixdeploy";
-          Environment = [ "HOME=/var/lib/nixdeploy" "XDG_CACHE_HOME=/var/cache/nixdeploy" ];
-          SuccessExitStatus = [ 1 2 3 5 ];
-        };
-      };
+      # Some time after each start the receiver runs once more, to judge whether the new system is confirmed (a
+      # watcher alone would look only at the start and at the next publication). The receiver's own unit.
       systemd.timers.nixdeploy-restart-settle = {
         wantedBy = [ "timers.target" ];
-        timerConfig.OnBootSec = "25min";
+        timerConfig = {
+          OnBootSec = "25min";
+          Unit = "${cfg.receiver.job.name}.service";
+        };
       };
     })
 
