@@ -590,7 +590,7 @@ in
             };
             armed = mkOption {
               type = types.str;
-              example = "/run/current-system/sw/bin/systemctl is-active --quiet nixboot-restart-deadline.service";
+              example = "/run/current-system/sw/bin/systemctl is-enabled --quiet nixboot-restart-deadline.service";
               description = ''
                 Exits zero when the running system can end a restart that hangs. No default: a machine with nobody
                 at its keyboard is not restarted without it.

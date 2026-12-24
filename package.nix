@@ -5,16 +5,16 @@
 # consumer, is how a fleet ends up running a receiver other than the one its checks name.
 #
 # Nothing is compiled here: the binary is the released static build of the code repository
-# corbet-infra/cdpl (src/, tests/ and the Cargo files lived here before), fetched by version and
+# corbet-forge/cidd, directory cdpl/ (releases up to 0.2.0: corbet-infra/cdpl), fetched by version and
 # checksum. Its tests run there, on every push and before a release. To move to a new release,
 # change `version` and `hash`: the hash is the release's SHA256SUMS line for the asset, as SRI:
 #
-#   v=0.1.0; nix hash convert --hash-algo sha256 --to sri "$(curl -fsSL \
-#     "https://git.corbet.ch/corbet-infra/cdpl/releases/download/v$v/SHA256SUMS" \
+#   v=0.3.0; nix hash convert --hash-algo sha256 --to sri "$(curl -fsSL \
+#     "https://git.corbet.ch/corbet-forge/cidd/releases/download/cdpl-v$v/SHA256SUMS" \
 #     | awk -v a="nixdeploy-v$v-x86_64-unknown-linux-musl" '$2 == a || $2 == "*" a {print $1}')"
 { lib, stdenvNoCC, fetchurl }:
 let
-  version = "0.2.0";
+  version = "0.3.0";
   target = "x86_64-unknown-linux-musl";
 in
 stdenvNoCC.mkDerivation {
@@ -22,8 +22,8 @@ stdenvNoCC.mkDerivation {
   inherit version;
 
   src = fetchurl {
-    url = "https://git.corbet.ch/corbet-infra/cdpl/releases/download/v${version}/nixdeploy-v${version}-${target}";
-    hash = "sha256-5i7hLjia0IFNcZjOTiFwYbj5auX6uOjw7UUUEz+aZVs=";
+    url = "https://git.corbet.ch/corbet-forge/cidd/releases/download/cdpl-v${version}/nixdeploy-v${version}-${target}";
+    hash = "sha256-8KQIiDV95rMZp2/+3eOD2u5UV2xD5cZDXo4CgabwaZw=";
   };
 
   dontUnpack = true;
@@ -38,8 +38,8 @@ stdenvNoCC.mkDerivation {
   '';
 
   meta = {
-    description = "Publisher and receiver in one binary: `nixdeploy publish` signs a manifest naming what each machine should run; `nixdeploy receive` sizes that change against its OWN store from narinfo metadata and refuses what would not survive activation, reporting a typed outcome (the released binary of corbet-infra/cdpl)";
-    homepage = "https://git.corbet.ch/corbet-infra/cdpl";
+    description = "Publisher and receiver in one binary: `nixdeploy publish` signs a manifest naming what each machine should run; `nixdeploy receive` sizes that change against its OWN store from narinfo metadata and refuses what would not survive activation, reporting a typed outcome (the released binary of corbet-forge/cidd)";
+    homepage = "https://git.corbet.ch/corbet-forge/cidd";
     license = lib.licenses.lgpl3Only;
     mainProgram = "nixdeploy";
     platforms = [ "x86_64-linux" ];

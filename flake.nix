@@ -20,7 +20,7 @@
   outputs = { self, nixpkgs, home-manager }:
     let
       lib = nixpkgs.lib;
-      # aarch64-linux left with the in-repo build: the receiver is a released binary of corbet-infra/cdpl
+      # aarch64-linux left with the in-repo build: the receiver is a released binary of corbet-forge/cidd
       # (package.nix), which ships x86_64 Linux only, and no aarch64 Linux machine runs a receiver. It
       # returns here when that release carries an aarch64-linux binary. On aarch64-darwin the checks
       # evaluate without the binary.

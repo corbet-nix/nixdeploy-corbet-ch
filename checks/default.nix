@@ -31,7 +31,7 @@
 # Nothing here boots or activates a generated script; the one script run at all is
 # the metrics writer wrapper against its dummy stub, to prove its shell line under a
 # bash-free PATH. The receiver binary's own
-# behaviour is tested where it lives -- `cargo test` in the code repository corbet-infra/cdpl,
+# behaviour is tested where it lives -- `cargo test` in the code repository corbet-forge/cidd,
 # on every push there and before each release that package.nix fetches -- and
 # duplicating that here would only prove Nix can start a process.
 { pkgs, lib, nixpkgs, home-manager, system, nixdeployModule, backendAdapters, metricsNixosModule, metricsSystemManagerModule, healthGate, nudgeLib, nudgeSenderModule, nudgeListenerNixosModule, nudgeListenerSystemManagerModule, pokeModule, deadmanModule, reachabilityGateModule }:

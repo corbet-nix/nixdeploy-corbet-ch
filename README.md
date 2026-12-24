@@ -141,7 +141,7 @@ A standalone Home Manager configuration composes
 | `nixdeploy.receiver.holdUnits` | `listOf str` | `[ ]` | Whole-unit globs (`*` only wildcard) whose start, stop, restart or reload holds the target. |
 | `nixdeploy.receiver.holdOnStop` | `listOf str` | `[ ]` | Like `holdUnits`, but only a stop or restart holds. |
 | `nixdeploy.receiver.fetchMemoryHigh` | `nullOr ints.positive` | `null` | `MemoryHigh=` for the fetch of a target's closure. |
-| `nixdeploy.receiver.restart` | `nullOr submodule` | `null` | `at`, `armed`, `gate`, `confirmed`, `command`: restart for a new kernel (NixOS). Needs a receiver release with `nixdeploy restart` (newer than 0.2.0). A new system that starts and then fails its own gate is reported by every run, but neither pinned nor rolled back: only the machine's own way back to the old boot entry leaves it. |
+| `nixdeploy.receiver.restart` | `nullOr submodule` | `null` | `at`, `armed`, `gate`, `confirmed`, `command`: restart for a new kernel (NixOS). Needs nixdeploy 0.3.0 or newer. A new system that starts and then fails its own gate is reported by every run, but neither pinned nor rolled back: only the machine's own way back to the old boot entry leaves it. |
 | `nixdeploy.receiver.holdWhile` | `nullOr str` | `null` | One command that must exit zero before activation; non-zero means `Held` and no pin. |
 | `nixdeploy.receiver.httpConnections` | `nullOr ints.positive` | `null` | Substituter connection concurrency, written through the adapter's `nixSettings` verb. |
 | `nixdeploy.receiver.downloadBufferSize` | `nullOr ints.positive` | `null` | Substituter download buffer size, written through the adapter's `nixSettings` verb. |
@@ -405,7 +405,7 @@ placeholder. Their build-time halves (`poke-behavior`,
 `deadman-reachability-wrappers`) are likewise Linux-only no-ops elsewhere.
 
 The receiver and publisher binary is code of its own repository,
-[corbet-infra/cdpl](https://git.corbet.ch/corbet-infra/cdpl): its `cargo test`
+[corbet-forge/cidd](https://git.corbet.ch/corbet-forge/cidd) (`cdpl/`): its `cargo test`
 (the unit tests and the integration tests `outcome_test`, `pipeline_test`,
 `release_system_test`, `rings_test`) runs there, and `package.nix` here fetches
 its released static binary by version and checksum, compiling nothing. Comments
