@@ -141,7 +141,7 @@ A standalone Home Manager configuration composes
 | `nixdeploy.receiver.holdUnits` | `listOf str` | `[ ]` | Whole-unit globs (`*` only wildcard) whose start, stop, restart or reload holds the target. |
 | `nixdeploy.receiver.holdOnStop` | `listOf str` | `[ ]` | Like `holdUnits`, but only a stop or restart holds. |
 | `nixdeploy.receiver.fetchMemoryHigh` | `nullOr ints.positive` | `null` | `MemoryHigh=` for the fetch of a target's closure. |
-| `nixdeploy.receiver.restart` | `nullOr submodule` | `null` | `at`, `armed`, `gate`, `confirmed`, `command`: restart for a new kernel (NixOS). Needs a receiver release with `nixdeploy restart` (newer than 0.2.0). |
+| `nixdeploy.receiver.restart` | `nullOr submodule` | `null` | `at`, `armed`, `gate`, `confirmed`, `command`: restart for a new kernel (NixOS). Needs a receiver release with `nixdeploy restart` (newer than 0.2.0). A new system that starts and then fails its own gate is reported by every run, but neither pinned nor rolled back: only the machine's own way back to the old boot entry leaves it. |
 | `nixdeploy.receiver.holdWhile` | `nullOr str` | `null` | One command that must exit zero before activation; non-zero means `Held` and no pin. |
 | `nixdeploy.receiver.httpConnections` | `nullOr ints.positive` | `null` | Substituter connection concurrency, written through the adapter's `nixSettings` verb. |
 | `nixdeploy.receiver.downloadBufferSize` | `nullOr ints.positive` | `null` | Substituter download buffer size, written through the adapter's `nixSettings` verb. |
@@ -306,7 +306,7 @@ Opt-in; wraps the operator-supplied reachability gate script (`script`, reading 
 
 | Option | Type | Default | Purpose |
 |---|---|---|---|
-| `nixdeploy.nixos.tolerateFailedUnits` | `listOf str` | `[ ]` | Extended regexes for unit names whose failure must not fail a status-4 NixOS switch. |
+| `nixdeploy.nixos.tolerateFailedUnits` | `listOf str` | `[ ]` | Extended regexes for unit names whose failure must not fail a status-4 NixOS switch. With `receiver.restart` the adapter adds its own `nixdeploy-restart.service`. |
 
 ### Validation
 

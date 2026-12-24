@@ -359,6 +359,10 @@ in
           StateDirectory = "nixdeploy";
         };
       };
+      # A restart command that failed leaves this unit failed, which is to be seen. It says nothing about a later
+      # switch, but switch-to-configuration counts every failed unit of the machine: each live switch would be rolled
+      # back and its target pinned.
+      nixdeploy.nixos.tolerateFailedUnits = [ "^nixdeploy-restart\\.service$" ];
       systemd.timers.nixdeploy-restart = {
         wantedBy = [ "timers.target" ];
         timerConfig.OnCalendar = cfg.receiver.restart.at;

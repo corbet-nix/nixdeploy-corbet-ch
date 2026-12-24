@@ -510,6 +510,12 @@ in
       && !(restartOut.systemd.services ? nixdeploy-restart-settle))
     "expected restart and fetchMemoryHigh in the rendered config, and the restart and settle timers")
 
+  (check "emission/a-failed-restart-unit-does-not-roll-back-a-later-switch"
+    (lib.any (re: builtins.match re "nixdeploy-restart.service" != null) restartOut.nixdeploy.nixos.tolerateFailedUnits
+      && !(lib.any (re: builtins.match re "nixdeploy-restart-other.service" != null) restartOut.nixdeploy.nixos.tolerateFailedUnits)
+      && nixosOut.nixdeploy.nixos.tolerateFailedUnits == [ ])
+    "expected the adapter to tolerate its own restart unit, exactly that one, and only with receiver.restart")
+
   (check "emission/no-restart-unit-and-no-wrapper-unless-asked"
     (!(nixosConfig ? restart) && !(nixosConfig ? realizeWrapper) && !(nixosOut.systemd.services ? nixdeploy-restart))
     "expected nothing of the restart or the fetch limit without the options")
