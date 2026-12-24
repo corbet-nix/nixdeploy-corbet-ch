@@ -193,8 +193,11 @@
         #
         # `restartIfChanged`/`stopIfChanged` match the oneshot's rule for the opposite reason: the
         # NEW closure may change this unit, and restarting it mid-activation would kill the
-        # process performing the switch. The new unit is picked up the next time it restarts for
-        # its own reasons; until then the old one is the one that must be allowed to finish.
+        # process performing the switch. The watcher takes the new unit by itself instead: after
+        # every finished run it asks `systemctl` what its unit starts, and when that is another
+        # binary or config than at its own start, it ends and `Restart=always` starts the new one.
+        # A watcher from before release 0.3.2 does not, and runs on until something else
+        # restarts it.
         "${name}-watch" = {
           description = "${description} (event subscription)";
           wantedBy = [ "multi-user.target" ];

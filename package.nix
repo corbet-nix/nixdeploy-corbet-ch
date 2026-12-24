@@ -9,12 +9,12 @@
 # checksum. Its tests run there, on every push and before a release. To move to a new release,
 # change `version` and `hash`: the hash is the release's SHA256SUMS line for the asset, as SRI:
 #
-#   v=0.3.1; nix hash convert --hash-algo sha256 --to sri "$(curl -fsSL \
+#   v=0.3.2; nix hash convert --hash-algo sha256 --to sri "$(curl -fsSL \
 #     "https://git.corbet.ch/corbet-forge/cidd/releases/download/cdpl-v$v/SHA256SUMS" \
 #     | awk -v a="nixdeploy-v$v-x86_64-unknown-linux-musl" '$2 == a || $2 == "*" a {print $1}')"
 { lib, stdenvNoCC, fetchurl }:
 let
-  version = "0.3.1";
+  version = "0.3.2";
   target = "x86_64-unknown-linux-musl";
 in
 stdenvNoCC.mkDerivation {
@@ -23,7 +23,7 @@ stdenvNoCC.mkDerivation {
 
   src = fetchurl {
     url = "https://git.corbet.ch/corbet-forge/cidd/releases/download/cdpl-v${version}/nixdeploy-v${version}-${target}";
-    hash = "sha256-YttADGNJYJNYjPsAnO8qh9zTpiDCYCApkHs1i+J1ULo=";
+    hash = "sha256-/q4Ax0frEt+AYDTFZXzij4dkHCbGyVLcor5++N4DEVA=";
   };
 
   dontUnpack = true;
