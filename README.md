@@ -379,6 +379,7 @@ signature) and the schema-v4 signed envelope. `receive` exit codes are
 | `eval-tests` | The option surface's assertions and derived values, module emission under all four backends, and the two pure libraries. It is a no-op placeholder on non-Linux systems. |
 | `tolerate-failed-units` | The status-4 switch judgement against a fake `systemctl`, a snapshot of user managers, and real `switch-to-configuration-ng` user-activation output. Linux only; a no-op elsewhere. |
 | `user-managers` | The user-manager switch/snapshot wrapper: exit status, live stderr, snapshot contents, and behaviour without a writable log. Linux only; a no-op elsewhere. |
+| `switch-inhibited` | The NixOS adapter's `inhibited` command against equal, changed, missing, empty and cut `switch-inhibitors` files. Linux only; a no-op elsewhere. |
 | `home-manager-foreign-nix-path` | A Home Manager activation succeeds in finding the configured `nixBinary`'s tools when the user manager's `PATH` contains no Nix. |
 | `system-manager-remote-realization` | The system-manager adapter substitutes an absent signed target with builders disabled and then registers and activates it inside a synthetic root. Linux only; a no-op elsewhere. |
 | `metrics-writer-shell` | The metrics writer wrappers exec their shell by absolute path and run under a bash-free `PATH`. Linux only; a no-op elsewhere. |

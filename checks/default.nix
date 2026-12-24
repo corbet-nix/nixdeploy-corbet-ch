@@ -204,6 +204,12 @@ in
     else
       pkgs.runCommand "nixdeploy-user-managers-linux-only" { } "touch $out";
 
+  switch-inhibited =
+    if pkgs.stdenv.hostPlatform.isLinux then
+      import ./switch-inhibited.nix { inherit pkgs lib nixdeployModule backendAdapters; }
+    else
+      pkgs.runCommand "nixdeploy-switch-inhibited-linux-only" { } "touch $out";
+
   home-manager-foreign-nix-path = import ./home-manager-foreign-nix-path.nix {
     inherit pkgs lib nixdeployModule backendAdapters;
   };
