@@ -1,0 +1,7 @@
+{
+  "cdpl": {
+    "version": "0.3.2",
+    "url": "https://git.corbet.ch/corbet-forge/cidd/releases/download/cdpl-v0.3.2/nixdeploy-v0.3.2-x86_64-unknown-linux-musl",
+    "sha256": "feae00c747eb12df806034c5657ce28f87641c26c6c952dca2be7ef8de031150"
+  }
+}

@@ -6,24 +6,20 @@
 #
 # Nothing is compiled here: the binary is the released static build of the code repository
 # corbet-forge/cidd, directory cdpl/ (releases up to 0.2.0: corbet-infra/cdpl), fetched by version and
-# checksum. Its tests run there, on every push and before a release. To move to a new release,
-# change `version` and `hash`: the hash is the release's SHA256SUMS line for the asset, as SRI:
+# checksum. Its tests run there, on every push and before a release.
 #
-#   v=0.3.2; nix hash convert --hash-algo sha256 --to sri "$(curl -fsSL \
-#     "https://git.corbet.ch/corbet-forge/cidd/releases/download/cdpl-v$v/SHA256SUMS" \
-#     | awk -v a="nixdeploy-v$v-x86_64-unknown-linux-musl" '$2 == a || $2 == "*" a {print $1}')"
+# The version, the download address and the checksum are in ./pins.json, moved by the dependency bot when cidd publishes a release
+# (the sha256 is the release's SHA256SUMS line for the asset); nobody writes them by hand.
 { lib, stdenvNoCC, fetchurl }:
 let
-  version = "0.3.2";
-  target = "x86_64-unknown-linux-musl";
+  pin = (builtins.fromJSON (builtins.readFile ./pins.json)).cdpl;
 in
 stdenvNoCC.mkDerivation {
   pname = "nixdeploy";
-  inherit version;
+  inherit (pin) version;
 
   src = fetchurl {
-    url = "https://git.corbet.ch/corbet-forge/cidd/releases/download/cdpl-v${version}/nixdeploy-v${version}-${target}";
-    hash = "sha256-/q4Ax0frEt+AYDTFZXzij4dkHCbGyVLcor5++N4DEVA=";
+    inherit (pin) url sha256;
   };
 
   dontUnpack = true;
