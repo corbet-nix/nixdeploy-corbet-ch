@@ -190,6 +190,8 @@ in
           touch $out
         '';
 
+  released-pins = import ./pins.nix { inherit pkgs; };
+
   metrics-writer-shell = metricsWriterShell;
 
   tolerate-failed-units =
