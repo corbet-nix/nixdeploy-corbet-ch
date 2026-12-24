@@ -36,7 +36,7 @@ let
     let
       cfg = evalNixos modules extra;
     in
-    !(builtins.tryEval (builtins.seq cfg.system.build.toplevel true)).success
+    !(builtins.tryEval (builtins.seq cfg.system.build.toplevel.drvPath true)).success
     && builtins.any (a: !a.assertion) cfg.assertions;
 
   channelPath = "/var/lib/nixdeploy-publisher/origin/channels/stable.json";
@@ -198,7 +198,7 @@ in
       "expected enabling the NixOS sender with empty addresses to fail its assertion")
 
     (check "nudge/nixos-sender-enabled-emits-hardened-path-and-service"
-      ((builtins.tryEval (builtins.seq senderEnabledCfg.system.build.toplevel true)).success
+      ((builtins.tryEval (builtins.seq senderEnabledCfg.system.build.toplevel.drvPath true)).success
         && senderEnabledCfg.systemd.paths.nixdeploy-nudge.pathConfig.PathChanged == channelPath
         && senderSvc.Type == "oneshot"
         && senderSvc.DynamicUser == true
@@ -215,7 +215,7 @@ in
       "expected the disabled NixOS listener module to emit no socket or service unit")
 
     (check "nudge/nixos-listener-enabled-emits-socket-and-journal-service"
-      ((builtins.tryEval (builtins.seq listenerEnabledCfg.system.build.toplevel true)).success
+      ((builtins.tryEval (builtins.seq listenerEnabledCfg.system.build.toplevel.drvPath true)).success
         && listenerSock.ListenDatagram == "0.0.0.0:${toString testPort}"
         && listenerSock.TriggerLimitIntervalSec == "10s"
         && listenerSock.TriggerLimitBurst == 5
@@ -237,9 +237,9 @@ in
       "expected enabling the NixOS listener with no system receiver and no users to fail its assertion")
 
     (check "nudge/nixos-sender-and-listener-same-unit-fails-assertion"
-      (!(builtins.tryEval (builtins.seq bothSameUnitCfg.system.build.toplevel true)).success
+      (!(builtins.tryEval (builtins.seq bothSameUnitCfg.system.build.toplevel.drvPath true)).success
         && builtins.any (a: !a.assertion) bothSameUnitCfg.assertions
-        && (builtins.tryEval (builtins.seq bothDistinctUnitsCfg.system.build.toplevel true)).success)
+        && (builtins.tryEval (builtins.seq bothDistinctUnitsCfg.system.build.toplevel.drvPath true)).success)
       "expected enabling sender and listener with the same unitName to fail assertion, and distinct unitNames to succeed")
 
     (check "nudge/system-manager-listener-shim-disabled-and-enabled"

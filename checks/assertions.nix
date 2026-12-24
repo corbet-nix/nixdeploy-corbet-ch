@@ -37,7 +37,7 @@ let
     }).config;
 
   buildFails = extraConfig:
-    !(builtins.tryEval (builtins.seq (evalNixdeploy extraConfig).system.build.toplevel true)).success;
+    !(builtins.tryEval (builtins.seq (evalNixdeploy extraConfig).system.build.toplevel.drvPath true)).success;
 
   # Reads one derived option back out of an evaluation, without forcing the config block at
   # all -- every fixture using this leaves the receiver disabled, so `buildLocality` is being

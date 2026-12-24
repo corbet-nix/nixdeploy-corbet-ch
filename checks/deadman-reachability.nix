@@ -33,7 +33,7 @@ let
     let
       cfg = evalNixos modules extra;
     in
-    !(builtins.tryEval (builtins.seq cfg.system.build.toplevel true)).success
+    !(builtins.tryEval (builtins.seq cfg.system.build.toplevel.drvPath true)).success
     && builtins.any (a: !a.assertion) cfg.assertions;
 
   hasPackage = cfg: pkg:
@@ -176,7 +176,7 @@ in
       "expected a pauseTimers entry not ending in .timer to fail its assertion")
 
     (check "deadman/enabled-emits-resume-and-timer-hold"
-      ((builtins.tryEval (builtins.seq enabledDeadmanCfg.system.build.toplevel true)).success
+      ((builtins.tryEval (builtins.seq enabledDeadmanCfg.system.build.toplevel.drvPath true)).success
         && execStartOf enabledDeadmanCfg "deadman-resume" == "${enabledDeadmanCfg.nixdeploy.deadman.package}/bin/deadman resume"
         && conditionOf enabledDeadmanCfg "nixdeploy-receiver" == "!/var/lib/deadman/paused-timers"
         && hasPackage enabledDeadmanCfg enabledDeadmanCfg.nixdeploy.deadman.package)
@@ -218,7 +218,7 @@ in
       "expected an overlay interface without an overlay address to fail its assertion")
 
     (check "reachability-gate/enabled-emits-package"
-      ((builtins.tryEval (builtins.seq enabledGateCfg.system.build.toplevel true)).success
+      ((builtins.tryEval (builtins.seq enabledGateCfg.system.build.toplevel.drvPath true)).success
         && hasPackage enabledGateCfg enabledGateCfg.nixdeploy.reachabilityGate.package)
       "expected the enabled reachability gate module with a valid RFC 5737 config to evaluate cleanly and install its package")
 

@@ -31,7 +31,7 @@ let
     let
       cfg = evalNixos modules extra;
     in
-    !(builtins.tryEval (builtins.seq cfg.system.build.toplevel true)).success
+    !(builtins.tryEval (builtins.seq cfg.system.build.toplevel.drvPath true)).success
     && builtins.any (a: !a.assertion) cfg.assertions;
 
   channelPath = "/var/lib/nixdeploy-publisher/origin/channels/stable.json";
@@ -148,24 +148,24 @@ in
       "expected a relative lockFile to fail its assertion")
 
     (check "poke/enabled-emits-channel-path-and-oneshot-service"
-      ((builtins.tryEval (builtins.seq enabledCfg.system.build.toplevel true)).success
+      ((builtins.tryEval (builtins.seq enabledCfg.system.build.toplevel.drvPath true)).success
         && enabledCfg.systemd.paths.nixdeploy-poke.pathConfig.PathChanged == channelPath
         && enabledCfg.systemd.services.nixdeploy-poke.serviceConfig.Type == "oneshot"
         && enabledCfg.systemd.services.nixdeploy-poke.serviceConfig.ExecStart == "${enabledCfg.nixdeploy.poke.package}/bin/nixdeploy-poke")
       "expected the enabled poke to emit the channel watcher path and oneshot service")
 
     (check "poke/lxc-target-standalone-and-alongside-enable"
-      ((builtins.tryEval (builtins.seq standaloneGuestCfg.system.build.toplevel true)).success
+      ((builtins.tryEval (builtins.seq standaloneGuestCfg.system.build.toplevel.drvPath true)).success
         && (standaloneGuestCfg.systemd.paths ? guest-receiver-poke)
         && (standaloneGuestCfg.systemd.services ? guest-receiver-poke)
-        && (builtins.tryEval (builtins.seq alongsideGuestCfg.system.build.toplevel true)).success
+        && (builtins.tryEval (builtins.seq alongsideGuestCfg.system.build.toplevel.drvPath true)).success
         && (alongsideGuestCfg.systemd.paths ? guest-receiver-poke)
         && (alongsideGuestCfg.systemd.services ? guest-receiver-poke)
         && alongsideGuestCfg.systemd.paths.guest-receiver-poke.pathConfig.PathChanged == channelPath)
       "expected the guest LXC target to emit its units both standalone and alongside the local poke")
 
     (check "poke/lxc-user-only-target-emits-custom-unit"
-      ((builtins.tryEval (builtins.seq conductorCfg.system.build.toplevel true)).success
+      ((builtins.tryEval (builtins.seq conductorCfg.system.build.toplevel.drvPath true)).success
         && (conductorCfg.systemd.paths ? guest-conductor-poke)
         && (conductorCfg.systemd.services ? guest-conductor-poke))
       "expected the user-only LXC target to emit the guest-conductor-poke units")

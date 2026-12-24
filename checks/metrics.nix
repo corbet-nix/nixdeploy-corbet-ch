@@ -75,7 +75,7 @@ let
     let
       cfg = evalNixos extra;
     in
-      !(builtins.tryEval (builtins.seq cfg.system.build.toplevel true)).success;
+      !(builtins.tryEval (builtins.seq cfg.system.build.toplevel.drvPath true)).success;
 
   disabledCfg = evalNixos { networking.hostName = "host-a"; };
   enabledCfg = evalNixos nixosEnabled;
@@ -207,8 +207,8 @@ in
     # that throws on an unset receiver URL, or any other eval error, fails here
     # rather than passing on a bare option read.
     (check "metrics/nixos-enabled-evaluates-cleanly"
-      ((builtins.tryEval (builtins.seq enabledCfg.system.build.toplevel true)).success
-        && (builtins.tryEval (builtins.seq receiverDerivedCfg.system.build.toplevel true)).success)
+      ((builtins.tryEval (builtins.seq enabledCfg.system.build.toplevel.drvPath true)).success
+        && (builtins.tryEval (builtins.seq receiverDerivedCfg.system.build.toplevel.drvPath true)).success)
       "expected the enabled NixOS metrics configurations (explicit and receiver-derived URL) to force system.build.toplevel cleanly")
 
     # Composed with the receiver module but no URL set anywhere: the receiver
@@ -217,7 +217,7 @@ in
     # "accessed but has no value defined".
     (check "metrics/nixos-composed-receiver-without-url-defaults-empty-and-fails-assertion"
       (composedNoUrlCfg.nixdeploy.metrics.manifestUrl == ""
-        && !(builtins.tryEval (builtins.seq composedNoUrlCfg.system.build.toplevel true)).success
+        && !(builtins.tryEval (builtins.seq composedNoUrlCfg.system.build.toplevel.drvPath true)).success
         && builtins.any (a: !a.assertion) composedNoUrlCfg.assertions)
       "expected manifestUrl to default to \"\" when composed with the receiver but no URL is set, failing via the metrics assertion")
 
@@ -226,7 +226,7 @@ in
     # assertion.
     (check "metrics/nixos-alone-without-url-defaults-empty-and-fails-assertion"
       (aloneNoUrlCfg.nixdeploy.metrics.manifestUrl == ""
-        && !(builtins.tryEval (builtins.seq aloneNoUrlCfg.system.build.toplevel true)).success
+        && !(builtins.tryEval (builtins.seq aloneNoUrlCfg.system.build.toplevel.drvPath true)).success
         && builtins.any (a: !a.assertion) aloneNoUrlCfg.assertions)
       "expected manifestUrl to default to \"\" when metrics stands alone with no URL, failing via the metrics assertion")
 
